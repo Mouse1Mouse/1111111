@@ -210,11 +210,12 @@ export async function saveNovaPayApiCredentials(credentials) {
 // A refresh token may have been rotated by NovaPay even when the caller loses
 // the response. This record contains no credential material; it lets a later
 // invocation stop safely instead of retrying a possibly spent token.
-export async function getNovaPayAuthAttempt() {
-  return store().get(NOVAPAY_AUTH_ATTEMPT_KEY, { type: 'json' });
+export async function getNovaPayAuthAttempt(blobStore = store()) {
+  const current = await blobStore.getWithMetadata(NOVAPAY_AUTH_ATTEMPT_KEY, { type: 'json' });
+  return current ? { ...current.data, etag: current.etag } : null;
 }
 
-export async function beginNovaPayAuthAttempt({ credentialEpoch, source } = {}) {
+export async function beginNovaPayAuthAttempt({ credentialEpoch, source } = {}, blobStore = store()) {
   const epoch = String(credentialEpoch || '').trim();
   if (!epoch) throw new Error('NovaPay authentication attempt requires a credential epoch');
   const attempt = {
@@ -224,19 +225,18 @@ export async function beginNovaPayAuthAttempt({ credentialEpoch, source } = {}) 
     source: String(source || 'unknown'),
     startedAt: new Date().toISOString()
   };
-  await store().setJSON(NOVAPAY_AUTH_ATTEMPT_KEY, attempt);
-  return attempt;
+  const written = await blobStore.setJSON(NOVAPAY_AUTH_ATTEMPT_KEY, attempt);
+  return { ...attempt, etag: written.etag };
 }
 
-export async function resolveNovaPayAuthAttempt(attempt) {
-  if (!attempt?.attemptId) return false;
-  const current = await store().getWithMetadata(NOVAPAY_AUTH_ATTEMPT_KEY, { type: 'json' });
-  if (!current || current.data?.attemptId !== attempt.attemptId) return false;
-  const resolved = await store().setJSON(NOVAPAY_AUTH_ATTEMPT_KEY, {
-    ...current.data,
+export async function resolveNovaPayAuthAttempt(attempt, blobStore = store()) {
+  if (!attempt?.attemptId || !attempt?.etag) return false;
+  const { etag, ...attemptData } = attempt;
+  const resolved = await blobStore.setJSON(NOVAPAY_AUTH_ATTEMPT_KEY, {
+    ...attemptData,
     state: 'resolved',
     resolvedAt: new Date().toISOString()
-  }, { onlyIfMatch: current.etag });
+  }, { onlyIfMatch: etag });
   return Boolean(resolved.modified);
 }
 
