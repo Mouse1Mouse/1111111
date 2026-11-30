@@ -1,6 +1,8 @@
 import {
   claimNovaPayMonitorDispatch,
-  connectOrderStore
+  connectOrderStore,
+  normalizeNovaPayMonitorHealth,
+  saveNovaPayMonitorHealth
 } from '../lib/order-store.js';
 import { runNovaPayMonitor } from './novapay-monitor.js';
 import { isNovaPayMonitorDispatchAuthorized } from '../lib/novapay-monitor-dispatch.js';
@@ -13,11 +15,48 @@ function response(statusCode, body) {
   };
 }
 
+export function novaPayMonitorHealthFromResponse(result) {
+  let body = {};
+  try {
+    body = JSON.parse(String(result?.body || '{}'));
+  } catch {
+    body = {};
+  }
+  const status = body.ok === true
+    ? 'completed'
+    : body.skipped === 'credential_rotation_in_progress'
+      ? 'deferred'
+      : body.skipped || body.reason
+        ? 'paused'
+        : 'failed';
+  return normalizeNovaPayMonitorHealth({
+    status,
+    source: body.source || 'unknown',
+    checked: body.checked,
+    payments: body.payments,
+    matched: body.matched,
+    checkboxDeliverySettlements: body.checkboxDeliverySettlements,
+    notified: body.notified,
+    reason: status === 'completed' ? null : body.reason || body.skipped || 'monitor_failed'
+  });
+}
+
+async function persistNovaPayMonitorHealth(saveHealth, health) {
+  try {
+    await saveHealth(health);
+  } catch {
+    // Never turn a completed reconciliation into a failed request because the
+    // non-secret diagnostic record could not be saved.
+    console.error('NovaPay monitor health persistence failed');
+  }
+}
+
 export function createNovaPayMonitorBackgroundHandler({
   authorize = isNovaPayMonitorDispatchAuthorized,
   connectStore = connectOrderStore,
   claimDispatch = claimNovaPayMonitorDispatch,
-  runMonitor = runNovaPayMonitor
+  runMonitor = runNovaPayMonitor,
+  saveMonitorHealth = saveNovaPayMonitorHealth
 } = {}) {
   return async (event) => {
     if (event.httpMethod !== 'POST' || !authorize(event.headers)) {
@@ -34,7 +73,18 @@ export function createNovaPayMonitorBackgroundHandler({
       console.info('NovaPay monitor background skipped a duplicate or overlapping dispatch');
       return response(200, { ok: false, skipped: 'duplicate_or_in_progress' });
     }
-    return runMonitor(event);
+    try {
+      const result = await runMonitor(event);
+      await persistNovaPayMonitorHealth(saveMonitorHealth, novaPayMonitorHealthFromResponse(result));
+      return result;
+    } catch (error) {
+      await persistNovaPayMonitorHealth(saveMonitorHealth, {
+        status: 'failed',
+        source: 'unknown',
+        reason: 'monitor_failed'
+      });
+      throw error;
+    }
   };
 }
 

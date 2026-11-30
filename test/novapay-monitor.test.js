@@ -5,6 +5,7 @@ import {
   configuredNovaPayBootstrap,
   createNovaPayMonitorScheduledHandler,
   fetchNovaPayPaymentsWithCredentialLease,
+  novaPayMonitorHealthForLog,
   novaPayBootstrapConfigurationStatus,
   selectNovaPayCredentials
 } from '../netlify/functions/novapay-monitor.js';
@@ -44,6 +45,7 @@ test('reports only boolean bootstrap configuration status', () => {
 
 test('keeps the scheduled monitor within the dispatcher path', async () => {
   let receivedEnv = null;
+  const logs = [];
   const handler = createNovaPayMonitorScheduledHandler({
     env: {
       NOVAPAY_LOGIN: 'api-user',
@@ -56,14 +58,58 @@ test('keeps the scheduled monitor within the dispatcher path', async () => {
     enqueueBackgroundRun: async ({ env }) => {
       receivedEnv = env;
       return { queued: true };
+    },
+    connectStore: () => {},
+    loadMonitorHealth: async () => ({
+      status: 'completed',
+      source: 'stored',
+      checked: 4,
+      payments: 1,
+      matched: 1,
+      checkboxDeliverySettlements: 0,
+      notified: 1,
+      completedAt: '2026-11-30T08:00:00.000Z',
+      refreshToken: 'must-not-be-logged'
+    }),
+    logger: {
+      info: (...args) => { logs.push(args); },
+      warn: () => {},
+      error: () => {}
     }
   });
 
-  const result = await handler();
+  const result = await handler({});
 
   assert.equal(result.statusCode, 202);
   assert.deepEqual(JSON.parse(result.body), { ok: true, queued: true });
   assert.equal(receivedEnv.NOVAPAY_LOGIN, 'api-user');
+  const healthLog = logs.find(([message]) => message === 'NovaPay monitor last result');
+  assert.deepEqual(healthLog[1], {
+    status: 'completed',
+    source: 'stored',
+    checked: 4,
+    payments: 1,
+    matched: 1,
+    checkboxDeliverySettlements: 0,
+    notified: 1,
+    reason: null,
+    completedAt: '2026-11-30T08:00:00.000Z'
+  });
+  assert.equal(JSON.stringify(healthLog[1]).includes('must-not-be-logged'), false);
+});
+
+test('uses an explicit no-result marker when no background health has been saved yet', () => {
+  assert.deepEqual(novaPayMonitorHealthForLog(null), {
+    status: 'not_recorded',
+    source: 'unknown',
+    checked: null,
+    payments: null,
+    matched: null,
+    checkboxDeliverySettlements: null,
+    notified: null,
+    reason: null,
+    completedAt: null
+  });
 });
 
 test('uses a safe, actionable category for a NovaPay authentication failure', () => {

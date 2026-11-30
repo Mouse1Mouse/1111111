@@ -5,6 +5,23 @@ const STORE_NAME = 'miva-instagram-orders';
 const NOVAPAY_CREDENTIAL_LEASE_KEY = 'locks/novapay-credential-rotation.json';
 const NOVAPAY_AUTH_ATTEMPT_KEY = 'integrations/novapay-auth-attempt.json';
 const NOVAPAY_MONITOR_DISPATCH_LEASE_KEY = 'locks/novapay-monitor-dispatch.json';
+const NOVAPAY_MONITOR_HEALTH_KEY = 'integrations/novapay-monitor-health.json';
+const NOVAPAY_MONITOR_HEALTH_STATUSES = new Set(['completed', 'paused', 'deferred', 'failed']);
+const NOVAPAY_MONITOR_HEALTH_SOURCES = new Set(['bootstrap', 'stored', 'not_needed', 'none', 'unknown']);
+const NOVAPAY_MONITOR_HEALTH_REASONS = new Set([
+  'not_configured',
+  'telegram_not_configured',
+  'credential_rotation_in_progress',
+  'credential_rotation_outcome_unknown',
+  'reauthorization_required',
+  'reconnect_required',
+  'refresh_token_rejected',
+  'certificate_rejected',
+  'upstream_http_5xx',
+  'upstream_http_4xx',
+  'user_authentication_rejected',
+  'monitor_failed'
+]);
 // Authentication can wait up to two minutes, followed by three read-only SOAP
 // calls. Leave a buffer so another scheduled/background invocation cannot
 // spend the same rotating pair while that bounded path is still in flight.
@@ -17,6 +34,39 @@ export function connectOrderStore(event) {
 
 function store() {
   return getStore(STORE_NAME);
+}
+
+function allowedNovaPayMonitorHealthValue(value, allowed, fallback = null) {
+  const normalized = String(value || '').trim();
+  return allowed.has(normalized) ? normalized : fallback;
+}
+
+function nonNegativeMonitorCount(value) {
+  const count = Number(value);
+  return Number.isInteger(count) && count >= 0 && count <= 100000 ? count : null;
+}
+
+function healthTimestamp(value, fallback = null) {
+  const milliseconds = Date.parse(String(value || ''));
+  return Number.isFinite(milliseconds) ? new Date(milliseconds).toISOString() : fallback;
+}
+
+// This rolling record is deliberately non-secret: it lets the short scheduled
+// dispatcher expose the most recent background outcome in its retained logs.
+// Never add credentials, login names, raw provider responses, or order data.
+export function normalizeNovaPayMonitorHealth(value = {}, { fallbackCompletedAt = null } = {}) {
+  const health = value && typeof value === 'object' ? value : {};
+  return {
+    status: allowedNovaPayMonitorHealthValue(health.status, NOVAPAY_MONITOR_HEALTH_STATUSES, 'failed'),
+    source: allowedNovaPayMonitorHealthValue(health.source, NOVAPAY_MONITOR_HEALTH_SOURCES, 'unknown'),
+    checked: nonNegativeMonitorCount(health.checked),
+    payments: nonNegativeMonitorCount(health.payments),
+    matched: nonNegativeMonitorCount(health.matched),
+    checkboxDeliverySettlements: nonNegativeMonitorCount(health.checkboxDeliverySettlements),
+    notified: nonNegativeMonitorCount(health.notified),
+    reason: allowedNovaPayMonitorHealthValue(health.reason, NOVAPAY_MONITOR_HEALTH_REASONS),
+    completedAt: healthTimestamp(health.completedAt, fallbackCompletedAt)
+  };
 }
 
 export async function getOrder(id) {
@@ -95,6 +145,19 @@ export async function listBotErrors({ limit = 10 } = {}) {
     .filter(Boolean)
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   return entries.slice(0, limit);
+}
+
+export async function getNovaPayMonitorHealth() {
+  const health = await store().get(NOVAPAY_MONITOR_HEALTH_KEY, { type: 'json' });
+  return health ? normalizeNovaPayMonitorHealth(health) : null;
+}
+
+export async function saveNovaPayMonitorHealth(health) {
+  const value = normalizeNovaPayMonitorHealth(health, {
+    fallbackCompletedAt: new Date().toISOString()
+  });
+  await store().setJSON(NOVAPAY_MONITOR_HEALTH_KEY, value);
+  return value;
 }
 
 export async function getFiscalShiftState(cashId) {

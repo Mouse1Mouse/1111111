@@ -12,7 +12,9 @@ import {
   connectOrderStore,
   getNovaPayAuthAttempt,
   getNovaPayApiCredentials,
+  getNovaPayMonitorHealth,
   listOrders,
+  normalizeNovaPayMonitorHealth,
   releaseNovaPayCredentialLease,
   releaseAction,
   resolveNovaPayAuthAttempt,
@@ -178,6 +180,23 @@ export function novaPayBootstrapConfigurationStatus(env = process.env) {
   };
 }
 
+export function novaPayMonitorHealthForLog(health) {
+  if (!health) {
+    return {
+      status: 'not_recorded',
+      source: 'unknown',
+      checked: null,
+      payments: null,
+      matched: null,
+      checkboxDeliverySettlements: null,
+      notified: null,
+      reason: null,
+      completedAt: null
+    };
+  }
+  return normalizeNovaPayMonitorHealth(health);
+}
+
 export function selectNovaPayCredentials(savedCredentials, bootstrap) {
   if (!bootstrap) return { kind: 'reconnect_required', credentials: null, source: 'none' };
   const savedIsCurrent = (
@@ -296,13 +315,13 @@ export async function runNovaPayMonitor(event) {
   const configurationStatus = novaPayBootstrapConfigurationStatus();
   if (!bootstrap || !configurationStatus.loginConfigured) {
     console.warn(`NovaPay monitor paused: API credentials must be reconnected ${JSON.stringify(configurationStatus)}`);
-    return { statusCode: 200, body: JSON.stringify({ ok: false, skipped: 'not_configured' }) };
+    return { statusCode: 200, body: JSON.stringify({ ok: false, skipped: 'not_configured', source: 'none' }) };
   }
 
   const chatIds = parseChatIds(process.env.TELEGRAM_OPERATOR_CHAT_IDS || process.env.TELEGRAM_CHAT_IDS);
   if (!process.env.TELEGRAM_BOT_TOKEN || chatIds.length === 0) {
     console.warn('NovaPay monitor skipped: Telegram is not configured');
-    return { statusCode: 200, body: JSON.stringify({ ok: false, skipped: 'telegram_not_configured' }) };
+    return { statusCode: 200, body: JSON.stringify({ ok: false, skipped: 'telegram_not_configured', source: 'none' }) };
   }
 
   try {
@@ -315,7 +334,7 @@ export async function runNovaPayMonitor(event) {
       : { kind: 'completed', payments: [], source: 'not_needed' };
     if (paymentResult.kind === 'deferred') {
       console.info('NovaPay monitor deferred: credential rotation is already in progress');
-      return { statusCode: 200, body: JSON.stringify({ ok: false, skipped: 'credential_rotation_in_progress' }) };
+      return { statusCode: 200, body: JSON.stringify({ ok: false, skipped: 'credential_rotation_in_progress', source: 'unknown' }) };
     }
     if (paymentResult.kind === 'auth_outcome_unknown') {
       console.warn('NovaPay monitor paused: authentication outcome is unknown; previous credentials will not be retried');
@@ -324,13 +343,14 @@ export async function runNovaPayMonitor(event) {
         body: JSON.stringify({
           ok: false,
           skipped: 'reauthorization_required',
-          reason: 'credential_rotation_outcome_unknown'
+          reason: 'credential_rotation_outcome_unknown',
+          source: paymentResult.source || 'unknown'
         })
       };
     }
     if (paymentResult.kind === 'reconnect_required') {
       console.warn('NovaPay monitor paused: API credentials must be reconnected');
-      return { statusCode: 200, body: JSON.stringify({ ok: false, skipped: 'reauthorization_required' }) };
+      return { statusCode: 200, body: JSON.stringify({ ok: false, skipped: 'reauthorization_required', source: 'none' }) };
     }
     console.info('NovaPay credential source', { source: paymentResult.source });
     const payments = paymentResult.payments;
@@ -386,6 +406,7 @@ export async function runNovaPayMonitor(event) {
     }
     const summary = {
       ok: true,
+      source: paymentResult.source,
       checked: awaiting.length,
       payments: payments.length,
       matched: matched.length,
@@ -404,7 +425,7 @@ export async function runNovaPayMonitor(event) {
       console.warn(`NovaPay monitor paused: NovaPay API authentication failed source=${source} reason=${authFailure}`);
       return {
         statusCode: 200,
-        body: JSON.stringify({ ok: false, skipped: 'reauthorization_required', reason: authFailure })
+        body: JSON.stringify({ ok: false, skipped: 'reauthorization_required', reason: authFailure, source })
       };
     }
     console.error('NovaPay monitor failed', String(error?.message || error).slice(0, 500));
@@ -413,7 +434,7 @@ export async function runNovaPayMonitor(event) {
       message: String(error?.message || error).slice(0, 500),
       createdAt: new Date().toISOString()
     });
-    return { statusCode: 500, body: JSON.stringify({ ok: false, error: 'NovaPay monitoring failed' }) };
+    return { statusCode: 500, body: JSON.stringify({ ok: false, error: 'NovaPay monitoring failed', source: 'unknown' }) };
   }
 }
 
@@ -422,28 +443,39 @@ export async function runNovaPayMonitor(event) {
 // immediately and performs the 120-second NovaPay authentication separately.
 export function createNovaPayMonitorScheduledHandler({
   env = process.env,
-  enqueueBackgroundRun = enqueueNovaPayMonitorBackgroundRun
+  enqueueBackgroundRun = enqueueNovaPayMonitorBackgroundRun,
+  connectStore = connectOrderStore,
+  loadMonitorHealth = getNovaPayMonitorHealth,
+  logger = console
 } = {}) {
-  return async () => {
+  return async (event) => {
+    try {
+      await connectStore(event);
+      const health = await loadMonitorHealth();
+      logger.info('NovaPay monitor last result', novaPayMonitorHealthForLog(health));
+    } catch {
+      // A telemetry read must never block a scheduled reconciliation.
+      logger.warn('NovaPay monitor last result unavailable');
+    }
     const bootstrap = configuredNovaPayBootstrap(env);
     const configurationStatus = novaPayBootstrapConfigurationStatus(env);
     if (!bootstrap || !configurationStatus.loginConfigured) {
-      console.warn(`NovaPay monitor paused: API credentials must be reconnected ${JSON.stringify(configurationStatus)}`);
+      logger.warn(`NovaPay monitor paused: API credentials must be reconnected ${JSON.stringify(configurationStatus)}`);
       return { statusCode: 200, body: JSON.stringify({ ok: false, skipped: 'not_configured' }) };
     }
 
     const chatIds = parseChatIds(env.TELEGRAM_OPERATOR_CHAT_IDS || env.TELEGRAM_CHAT_IDS);
     if (!env.TELEGRAM_BOT_TOKEN || chatIds.length === 0) {
-      console.warn('NovaPay monitor skipped: Telegram is not configured');
+      logger.warn('NovaPay monitor skipped: Telegram is not configured');
       return { statusCode: 200, body: JSON.stringify({ ok: false, skipped: 'telegram_not_configured' }) };
     }
 
     try {
       const result = await enqueueBackgroundRun({ env });
-      console.info('NovaPay monitor background dispatched', { queued: result.queued });
+      logger.info('NovaPay monitor background dispatched', { queued: result.queued });
       return { statusCode: 202, body: JSON.stringify({ ok: true, queued: true }) };
     } catch (error) {
-      console.error('NovaPay monitor dispatch failed', String(error?.message || error).slice(0, 180));
+      logger.error('NovaPay monitor dispatch failed', String(error?.message || error).slice(0, 180));
       return { statusCode: 500, body: JSON.stringify({ ok: false, error: 'NovaPay monitor dispatch failed' }) };
     }
   };

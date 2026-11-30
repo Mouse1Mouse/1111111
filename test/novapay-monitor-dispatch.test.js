@@ -6,7 +6,10 @@ import {
   NOVAPAY_MONITOR_BACKGROUND_PATH,
   signNovaPayMonitorDispatch
 } from '../netlify/lib/novapay-monitor-dispatch.js';
-import { createNovaPayMonitorBackgroundHandler } from '../netlify/functions/novapay-monitor-background.js';
+import {
+  createNovaPayMonitorBackgroundHandler,
+  novaPayMonitorHealthFromResponse
+} from '../netlify/functions/novapay-monitor-background.js';
 
 const dispatchId = '2f8751ec-4b11-48d5-a3d4-3e1a20f5cf54';
 const issuedAt = 1_763_500_000_000;
@@ -93,4 +96,61 @@ test('background handler does not connect or run for an unauthorized request', a
 
   assert.equal(result.statusCode, 200);
   assert.deepEqual(JSON.parse(result.body), { ok: false, skipped: 'unauthorized_dispatch' });
+});
+
+test('persists a safe background health summary after a monitor run', async () => {
+  let savedHealth = null;
+  const handler = createNovaPayMonitorBackgroundHandler({
+    authorize: () => true,
+    connectStore: () => {},
+    claimDispatch: async () => true,
+    runMonitor: async () => ({
+      statusCode: 200,
+      body: JSON.stringify({
+        ok: true,
+        source: 'stored',
+        checked: 4,
+        payments: 1,
+        matched: 1,
+        checkboxDeliverySettlements: 0,
+        notified: 1,
+        refreshToken: 'must-not-be-persisted'
+      })
+    }),
+    saveMonitorHealth: async (value) => { savedHealth = value; }
+  });
+
+  await handler({ httpMethod: 'POST', headers: { 'x-miva-novapay-dispatch-id': dispatchId } });
+
+  assert.deepEqual(savedHealth, {
+    status: 'completed',
+    source: 'stored',
+    checked: 4,
+    payments: 1,
+    matched: 1,
+    checkboxDeliverySettlements: 0,
+    notified: 1,
+    reason: null,
+    completedAt: null
+  });
+  assert.equal(JSON.stringify(savedHealth).includes('must-not-be-persisted'), false);
+});
+
+test('classifies a failed monitor response without copying its error text', () => {
+  const health = novaPayMonitorHealthFromResponse({
+    statusCode: 500,
+    body: JSON.stringify({ ok: false, error: 'upstream returned a sensitive diagnostic' })
+  });
+
+  assert.deepEqual(health, {
+    status: 'failed',
+    source: 'unknown',
+    checked: null,
+    payments: null,
+    matched: null,
+    checkboxDeliverySettlements: null,
+    notified: null,
+    reason: 'monitor_failed',
+    completedAt: null
+  });
 });
