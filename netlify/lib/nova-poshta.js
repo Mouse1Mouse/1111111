@@ -7,6 +7,26 @@ export const STANDARD_PARCEL = Object.freeze({
   dimensions: Object.freeze({ length: 44, width: 34, height: 5 })
 });
 let apiQueue = Promise.resolve();
+// Only these directory methods are safe to repeat after an uncertain network
+// failure. Never retry a potentially successful write such as creating a TTN.
+const RETRYABLE_DIRECTORY_METHODS = new Set([
+  'AddressGeneral:searchSettlements',
+  'AddressGeneral:getSettlements',
+  'AddressGeneral:getWarehouses'
+]);
+const DIRECTORY_BUDGET_MS = 18000;
+
+function withDirectoryDeadline(options) {
+  return Number.isFinite(options.directoryDeadlineAt)
+    ? options
+    : { ...options, directoryDeadlineAt: Date.now() + DIRECTORY_BUDGET_MS };
+}
+
+function directoryTimeLeft(options) {
+  const remaining = options.directoryDeadlineAt - Date.now();
+  if (remaining <= 0) throw new Error('nova_poshta_directory_timeout');
+  return remaining;
+}
 
 function apiKey(value = process.env.NOVA_POSHTA_API_KEY, allowAnonymous = false) {
   const key = cleanText(value, 120);
@@ -56,17 +76,34 @@ function isRateLimitResponse(result, data) {
 
 async function novaPoshtaCallWithRetry(modelName, calledMethod, methodProperties = {}, options = {}) {
   const key = apiKey(options.apiKey, options.allowAnonymousApiKey === true);
+  const isDirectoryLookup = RETRYABLE_DIRECTORY_METHODS.has(`${modelName}:${calledMethod}`);
   const retryBaseDelayMs = Number.isFinite(Number(options.retryBaseDelayMs))
     ? Math.max(0, Number(options.retryBaseDelayMs))
     : 1500;
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const result = await fetch(API_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json; charset=utf-8' },
-      body: JSON.stringify({ apiKey: key, modelName, calledMethod, methodProperties }),
-      redirect: 'follow',
-      signal: AbortSignal.timeout(25000)
-    });
+    let result;
+    const timeoutMs = isDirectoryLookup ? Math.min(8000, directoryTimeLeft(options)) : 25000;
+    try {
+      result = await fetch(API_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ apiKey: key, modelName, calledMethod, methodProperties }),
+        redirect: 'follow',
+        // Two directory attempts must fit the normal function time limit.
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch (error) {
+      if (!isDirectoryLookup || !(error instanceof TypeError || error?.name === 'TimeoutError')) throw error;
+      if (attempt >= 1) {
+        throw new Error(error?.name === 'TimeoutError'
+          ? 'nova_poshta_directory_timeout'
+          : 'nova_poshta_directory_unavailable');
+      }
+      const delayMs = Math.min(retryBaseDelayMs, 500);
+      if (delayMs >= directoryTimeLeft(options)) throw new Error('nova_poshta_directory_timeout');
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      continue;
+    }
     const data = await result.json().catch(() => ({}));
     if (result.ok && data?.success === true) {
       return { data: Array.isArray(data.data) ? data.data : [], warnings: data.warnings || [] };
@@ -74,15 +111,29 @@ async function novaPoshtaCallWithRetry(modelName, calledMethod, methodProperties
     if (!isRateLimitResponse(result, data)) throw safeApiError(data, 'nova_poshta_api_failed');
     if (attempt === 3) throw safeApiError(data, 'nova_poshta_rate_limited');
     const delayMs = retryBaseDelayMs * (2 ** attempt);
+    if (isDirectoryLookup && delayMs >= directoryTimeLeft(options)) {
+      throw new Error('nova_poshta_directory_timeout');
+    }
     if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
   throw new Error('nova_poshta_api_failed');
 }
 
 export function novaPoshtaCall(modelName, calledMethod, methodProperties = {}, options = {}) {
-  const request = apiQueue.then(() => novaPoshtaCallWithRetry(modelName, calledMethod, methodProperties, options));
+  const isDirectoryLookup = RETRYABLE_DIRECTORY_METHODS.has(`${modelName}:${calledMethod}`);
+  const requestOptions = isDirectoryLookup ? withDirectoryDeadline(options) : options;
+  const request = apiQueue.then(() => novaPoshtaCallWithRetry(modelName, calledMethod, methodProperties, requestOptions));
   apiQueue = request.catch(() => {});
-  return request;
+  if (!isDirectoryLookup) return request;
+  // The queue may already contain a slow request. Do not let waiting for it
+  // exhaust a function invocation, and skip this lookup if its deadline passes.
+  const remaining = requestOptions.directoryDeadlineAt - Date.now();
+  if (remaining <= 0) return Promise.reject(new Error('nova_poshta_directory_timeout'));
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('nova_poshta_directory_timeout')), remaining);
+  });
+  return Promise.race([request, deadline]).finally(() => clearTimeout(timer));
 }
 
 function selectedByRef(items, configuredRef) {
@@ -158,6 +209,7 @@ function requestedWarehouseNumber(value) {
 }
 
 export async function searchNovaPoshtaSettlements(cityValue, options = {}) {
+  options = withDirectoryDeadline(options);
   const city = recipientCityName(cityValue);
   if (!city) throw new Error('nova_poshta_destination_missing');
   const methodProperties = {
@@ -234,14 +286,18 @@ function normalizedSettlementText(value) {
     .trim();
 }
 
-function settlementContextScore(item, cityValue) {
+function settlementContextTokens(cityValue) {
   const city = recipientCityName(cityValue);
-  const context = normalizedSettlementText(cityValue)
+  return normalizedSettlementText(cityValue)
     .replace(normalizedSettlementText(city), '')
     .split(' ')
     .filter((token) => token.length >= 3 && ![
       'місто', 'село', 'селище', 'область', 'обл', 'район', 'рн'
     ].includes(token));
+}
+
+function settlementContextScore(item, cityValue) {
+  const context = settlementContextTokens(cityValue);
   if (!context.length) return 0;
   const present = normalizedSettlementText([
     item.Present,
@@ -272,44 +328,58 @@ function settlementChoice(item) {
 }
 
 export async function resolveNovaPoshtaSettlement(cityValue, options = {}) {
+  options = withDirectoryDeadline(options);
   const city = recipientCityName(cityValue).toLocaleLowerCase('uk-UA');
   const settlements = await searchNovaPoshtaSettlements(cityValue, options);
   const configuredRef = cleanText(options.settlementRef, 60);
   if (configuredRef) {
-    const configured = settlements.find(
-      (item) => item.Ref === configuredRef || item.DeliveryCity === configuredRef
-    );
-    if (configured) return configured;
+    // New clients send the unique settlement Ref. Older cached clients send
+    // DeliveryCity, which is not necessarily unique across settlements.
+    const settlementMatches = settlements.filter((item) => item.Ref === configuredRef);
+    const matches = settlementMatches.length
+      ? settlementMatches
+      : settlements.filter((item) => item.DeliveryCity === configuredRef);
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      const error = new Error('nova_poshta_city_ambiguous');
+      error.settlements = matches.slice(0, 10).map(settlementChoice);
+      throw error;
+    }
     throw new Error('nova_poshta_city_not_found');
   }
   const exact = settlements.filter(
     (item) => cleanText(item.MainDescription, 120).toLocaleLowerCase('uk-UA') === city
   );
-  let candidates = exact.length ? exact : settlements;
+  const candidates = exact.length ? exact : settlements;
   const requestedType = settlementTypePrefix(cityValue);
-  if (requestedType) {
-    const sameType = candidates.filter((item) => settlementTypePrefix(item.Present) === requestedType);
-    if (sameType.length) candidates = sameType;
-  } else {
-    const cities = candidates.filter((item) => settlementTypePrefix(item.Present) === 'м');
-    if (cities.length === 1) return cities[0];
-  }
   if (!candidates.length) throw new Error('nova_poshta_city_not_found');
-  if (candidates.length === 1) return candidates[0];
+  const resultType = exact.length === 1 ? settlementTypePrefix(exact[0].Present) : '';
+  const contextTokens = settlementContextTokens(cityValue);
+  const contextMatches = !contextTokens.length || (
+    exact.length === 1 && settlementContextScore(exact[0], cityValue) === contextTokens.length
+  );
+  if (exact.length === 1 && contextMatches &&
+      (!requestedType || !resultType || requestedType === resultType)) return exact[0];
 
+  // A partial/incorrect name or duplicate exact names require a human choice,
+  // even when a district or settlement type seems to identify one result.
   const ranked = candidates
-    .map((item) => ({ item, score: settlementContextScore(item, cityValue) }))
+    .map((item) => ({
+      item,
+      score: settlementContextScore(item, cityValue) +
+        (requestedType && settlementTypePrefix(item.Present) === requestedType ? 0.1 : 0)
+    }))
     .sort((left, right) => right.score - left.score);
-  if (ranked[0].score > 0 && ranked[0].score > ranked[1].score) return ranked[0].item;
 
   const error = new Error('nova_poshta_city_ambiguous');
-  error.settlements = candidates.slice(0, 10).map(settlementChoice);
+  error.settlements = ranked.slice(0, 10).map(({ item }) => settlementChoice(item));
   throw error;
 }
 
 export async function listNovaPoshtaWarehouses(cityValue, options = {}) {
-  const city = recipientCityName(cityValue);
+  options = withDirectoryDeadline(options);
   const settlement = await resolveNovaPoshtaSettlement(cityValue, options);
+  const city = recipientCityName(settlement.MainDescription || settlement.Description || settlement.Present);
   const response = await novaPoshtaCall('AddressGeneral', 'getWarehouses', {
     CityRef: settlement.DeliveryCity,
     SettlementRef: settlement.Ref,
@@ -329,6 +399,15 @@ export function parseSenderWarehouseSelection(value) {
   const city = text.slice(0, match.index).replace(/[\s,;:-]+$/u, '').trim();
   if (city.length < 2 || number === '0') return null;
   return { city, branch: `Відділення №${number}`, number };
+}
+
+export function shipmentOptionsForCorrectedCity(options, previousCity, newCity) {
+  const updated = { ...(options || {}) };
+  if (cleanText(previousCity, 120).toLocaleLowerCase('uk-UA') !==
+      cleanText(newCity, 120).toLocaleLowerCase('uk-UA')) {
+    delete updated.recipientSettlementRef;
+  }
+  return updated;
 }
 
 export function parseShipmentPreviewOptions(value) {
@@ -389,10 +468,12 @@ function bestWarehouse(candidates) {
 }
 
 export async function resolveNovaPoshtaWarehouse(cityValue, queryValue, options = {}) {
-  const city = recipientCityName(cityValue);
+  options = withDirectoryDeadline(options);
+  const requestedCity = recipientCityName(cityValue);
   const query = cleanText(queryValue, 180);
-  if (!city || !query) throw new Error('nova_poshta_destination_missing');
+  if (!requestedCity || !query) throw new Error('nova_poshta_destination_missing');
   const settlement = await resolveNovaPoshtaSettlement(cityValue, options);
+  const city = recipientCityName(settlement.MainDescription || settlement.Description || settlement.Present);
   const number = requestedWarehouseNumber(query);
   const baseProperties = {
     CityRef: settlement.DeliveryCity,
@@ -471,6 +552,7 @@ export function buildNovaPoshtaCargoDescription(order = {}, options = {}) {
 }
 
 export async function prepareNovaPoshtaShipment(order, options = {}) {
+  options = withDirectoryDeadline(options);
   const totalAmount = parseAmount(order?.totalAmount);
   const codAmount = parseAmount(order?.codAmount);
   if (totalAmount === null || codAmount === null || totalAmount <= 0) throw new Error('invalid_order_amounts');

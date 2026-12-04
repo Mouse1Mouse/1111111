@@ -54,7 +54,8 @@ import {
   isNovaPoshtaConfigured,
   parseSenderWarehouseSelection,
   parseShipmentPreviewOptions,
-  prepareNovaPoshtaShipment
+  prepareNovaPoshtaShipment,
+  shipmentOptionsForCorrectedCity
 } from '../lib/nova-poshta.js';
 import {
   clearSession,
@@ -269,6 +270,8 @@ function shipmentErrorText(error) {
     nova_poshta_warehouse_not_found: 'Не вдалося знайти це відділення Нової пошти. Виправте місто або відділення в замовленні.',
     nova_poshta_warehouse_ambiguous: 'Знайдено кілька схожих відділень. Уточніть номер або адресу відділення в замовленні.',
     nova_poshta_rate_limited: 'Нова пошта тимчасово обмежила кількість API-запитів. Бот уже виконав автоматичні повтори.',
+    nova_poshta_directory_timeout: 'Довідник Нової пошти не відповів вчасно. Спробуйте ще раз пізніше.',
+    nova_poshta_directory_unavailable: 'Немає зв’язку з довідником Нової пошти. Спробуйте ще раз пізніше.',
     invalid_recipient_phone: 'Телефон клієнта не підходить для створення ТТН.',
     nova_poshta_api_failed: 'Нова пошта відхилила запит. Перевірте API-ключ і дані бізнес-акаунта.',
     invalid_shipment_weight: 'Оберіть правильну вагу відправлення.',
@@ -311,8 +314,8 @@ async function promptForSettlementChoice(
     updatedAt: new Date().toISOString()
   });
   const heading = settlementRole === 'sender'
-    ? 'Знайдено кілька міст відправника. Оберіть правильне:'
-    : 'Знайдено кілька населених пунктів отримувача. Оберіть правильний район та область:';
+    ? 'Перевірте та оберіть населений пункт відправника:'
+    : 'Перевірте та оберіть населений пункт отримувача, район і область:';
   await replaceOrSendMessage(bot, chatId, messageId, `<b>${heading}</b>`, {
     reply_markup: {
       inline_keyboard: [
@@ -873,14 +876,16 @@ async function handleSessionInput(bot, chatId, text, session) {
 
     let updated;
     try {
+      const shipmentOptions = shipmentOptionsForCorrectedCity(session.shipmentOptions, order.city, city);
       updated = updateOrderDetails(order, { city });
       await saveOrder(updated);
-      const shipment = await prepareNovaPoshtaShipment(updated, session.shipmentOptions || {});
+      await saveSession(chatId, { ...session, shipmentOptions, updatedAt: new Date().toISOString() });
+      const shipment = await prepareNovaPoshtaShipment(updated, shipmentOptions);
       const nextSession = {
         mode: 'confirm_nova_poshta_ttn',
         orderId: updated.id,
         senderWarehouse: session.senderWarehouse || defaultSenderWarehouse(),
-        shipmentOptions: session.shipmentOptions || {},
+        shipmentOptions,
         shipment,
         previewMessageId: session.previewMessageId,
         updatedAt: new Date().toISOString()
@@ -894,7 +899,7 @@ async function handleSessionInput(bot, chatId, text, session) {
         chatId,
         updated || order,
         error,
-        session.shipmentOptions || {},
+        shipmentOptionsForCorrectedCity(session.shipmentOptions, order.city, city),
         session.previewMessageId
       )) return;
       await bot.sendMessage(chatId, `❌ ${escapeHtml(shipmentErrorText(error))}\n\nВведіть назву міста ще раз або скористайтеся «Редагувати замовлення».`);

@@ -27,7 +27,8 @@ function publicSettlementItems(items) {
   const seen = new Set();
   return items
     .map((item) => ({
-      Ref: cleanText(item?.DeliveryCity, 60),
+      // Settlement Ref is unique even when multiple places share DeliveryCity.
+      Ref: cleanText(item?.Ref || item?.DeliveryCity, 60),
       Description: cleanText(item?.Present || item?.MainDescription, 240)
     }))
     .filter((item) => {
@@ -62,7 +63,8 @@ export const handler = async (event) => {
     if (body.action === 'warehouses') {
       const cityName = cleanText(body.cityName, 120);
       if (cityName.length < 2) return response(400, { ok: false });
-      const warehouses = await listNovaPoshtaWarehouses(cityName);
+      const cityRef = cleanText(body.cityRef, 60);
+      const warehouses = await listNovaPoshtaWarehouses(cityName, { settlementRef: cityRef });
       return response(200, { ok: true, data: publicDirectoryItems(warehouses) });
     }
 
@@ -70,7 +72,8 @@ export const handler = async (event) => {
       const cityName = cleanText(body.cityName, 120);
       const query = cleanText(body.query, 180);
       if (cityName.length < 2 || query.length < 1) return response(400, { ok: false });
-      const warehouse = await resolveNovaPoshtaWarehouse(cityName, query);
+      const cityRef = cleanText(body.cityRef, 60);
+      const warehouse = await resolveNovaPoshtaWarehouse(cityName, query, { settlementRef: cityRef });
       return response(200, { ok: true, data: publicDirectoryItems([warehouse]) });
     }
 

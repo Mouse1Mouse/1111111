@@ -143,7 +143,8 @@ export default function OrderForm({ onBack }: OrderFormProps) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             action: "warehouses",
-            cityName: selectedCityName
+            cityName: selectedCityName,
+            cityRef: selectedCityRef
           }),
         });
         const data = await response.json();

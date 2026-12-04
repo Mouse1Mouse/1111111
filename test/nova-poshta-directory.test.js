@@ -118,6 +118,95 @@ test('Nova Poshta directory loads warehouses for a selected city label', async (
   }
 });
 
+test('uses the explicitly selected city ref for duplicate names and rejects an unknown ref', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.NOVA_POSHTA_API_KEY;
+  process.env.NOVA_POSHTA_API_KEY = 'server-test-key';
+  const requests = [];
+  globalThis.fetch = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    requests.push(request);
+    return {
+      ok: true, status: 200,
+      json: async () => request.calledMethod === 'searchSettlements'
+        ? { success: true, data: [{ Addresses: [
+          { Ref: 'first-settlement', DeliveryCity: 'first-city', MainDescription: 'Березівка', Present: 'с. Березівка, Сарненський р-н' },
+          { Ref: 'second-settlement', DeliveryCity: 'second-city', MainDescription: 'Березівка', Present: 'с. Березівка, Рівненський р-н' }
+        ] }] }
+        : { success: true, data: [{ Ref: 'branch', Description: 'Відділення №1' }] }
+    };
+  };
+  try {
+    const result = await handler({ httpMethod: 'POST', headers: {}, body: JSON.stringify({
+      action: 'warehouses', cityName: 'с. Березівка, Рівненський р-н', cityRef: 'second-city'
+    }) });
+    assert.equal(result.statusCode, 200);
+    assert.equal(requests[1].methodProperties.CityRef, 'second-city');
+    assert.equal(requests[1].methodProperties.SettlementRef, 'second-settlement');
+
+    const beforeInvalid = requests.length;
+    const invalid = await handler({ httpMethod: 'POST', headers: {}, body: JSON.stringify({
+      action: 'warehouses', cityName: 'с. Березівка, Рівненський р-н', cityRef: 'unknown-city'
+    }) });
+    assert.equal(invalid.statusCode, 502);
+    assert.equal(JSON.parse(invalid.body).reason, 'nova_poshta_city_not_found');
+    assert.equal(requests.length, beforeInvalid + 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.NOVA_POSHTA_API_KEY;
+    else process.env.NOVA_POSHTA_API_KEY = originalKey;
+  }
+});
+
+test('distinguishes settlement refs sharing one DeliveryCity and rejects ambiguous legacy refs', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.NOVA_POSHTA_API_KEY;
+  process.env.NOVA_POSHTA_API_KEY = 'server-test-key';
+  const requests = [];
+  globalThis.fetch = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    requests.push(request);
+    return {
+      ok: true, status: 200,
+      json: async () => request.calledMethod === 'searchSettlements'
+        ? { success: true, data: [{ Addresses: [
+          { Ref: 'novi-tereshky-settlement', DeliveryCity: 'shared-city', MainDescription: 'Нові Терешки', Present: 'с. Нові Терешки, Полтавська обл.' },
+          { Ref: 'tereshky-settlement', DeliveryCity: 'shared-city', MainDescription: 'Терешки', Present: 'с. Терешки, Полтавська обл.' }
+        ] }] }
+        : { success: true, data: [{ Ref: 'branch', Description: 'Відділення №1' }] }
+    };
+  };
+  try {
+    const cities = await handler({ httpMethod: 'POST', headers: {}, body: JSON.stringify({
+      action: 'cities', query: 'Терешки'
+    }) });
+    assert.deepEqual(JSON.parse(cities.body).data.map((item) => item.Ref), [
+      'novi-tereshky-settlement', 'tereshky-settlement'
+    ]);
+    const chosen = await handler({ httpMethod: 'POST', headers: {}, body: JSON.stringify({
+      action: 'warehouses', cityName: 'с. Терешки, Полтавська обл.', cityRef: 'tereshky-settlement'
+    }) });
+    assert.equal(chosen.statusCode, 200);
+    const warehouseRequest = requests.find((item) => item.calledMethod === 'getWarehouses');
+    assert.equal(warehouseRequest.methodProperties.CityRef, 'shared-city');
+    assert.equal(warehouseRequest.methodProperties.SettlementRef, 'tereshky-settlement');
+    assert.equal(warehouseRequest.methodProperties.CityName, 'Терешки');
+
+    const beforeLegacy = requests.length;
+    const legacy = await handler({ httpMethod: 'POST', headers: {}, body: JSON.stringify({
+      action: 'warehouses', cityName: 'с. Терешки, Полтавська обл.', cityRef: 'shared-city'
+    }) });
+    assert.equal(legacy.statusCode, 502);
+    assert.equal(JSON.parse(legacy.body).reason, 'nova_poshta_city_ambiguous');
+    assert.equal(requests.length, beforeLegacy + 1);
+    assert.equal(requests.at(-1).calledMethod, 'searchSettlements');
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.NOVA_POSHTA_API_KEY;
+    else process.env.NOVA_POSHTA_API_KEY = originalKey;
+  }
+});
+
 test('Nova Poshta directory resolves a high-numbered post locker exactly', async () => {
   const originalFetch = globalThis.fetch;
   const originalKey = process.env.NOVA_POSHTA_API_KEY;

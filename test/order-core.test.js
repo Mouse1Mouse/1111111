@@ -34,6 +34,7 @@ import {
   createNovaPoshtaWaybill,
   downloadNovaPoshtaMarking,
   formatNovaPoshtaDate,
+  listNovaPoshtaWarehouses,
   normalizeNovaPoshtaPhone,
   novaPoshtaCall,
   parseSenderWarehouseSelection,
@@ -41,6 +42,7 @@ import {
   recipientCityName,
   resolveNovaPoshtaSettlement,
   resolveNovaPoshtaWarehouse,
+  shipmentOptionsForCorrectedCity,
   STANDARD_PARCEL
 } from '../netlify/lib/nova-poshta.js';
 import {
@@ -813,7 +815,7 @@ test('normalizes full Ukrainian settlement type words before searching', () => {
   assert.equal(recipientCityName('с. Мала Павлівка'), 'Мала Павлівка');
 });
 
-test('requires a choice for duplicate settlement names and honors district context', async () => {
+test('requires a choice for duplicate names even with district context', async () => {
   const originalFetch = globalThis.fetch;
   const settlements = [{
     DeliveryCity: 'sarny-ref',
@@ -849,11 +851,13 @@ test('requires a choice for duplicate settlement names and honors district conte
       }
     );
 
-    const byDistrict = await resolveNovaPoshtaSettlement(
-      'село Березівка, Сарненський район, Рівненська область',
-      { apiKey: 'test-key', retryBaseDelayMs: 0 }
+    await assert.rejects(
+      () => resolveNovaPoshtaSettlement('село Березівка, Сарненський район, Рівненська область', {
+        apiKey: 'test-key', retryBaseDelayMs: 0
+      }),
+      (error) => error.message === 'nova_poshta_city_ambiguous' &&
+        error.settlements.length === 2 && /Сарненський/.test(error.settlements[0].Description)
     );
-    assert.equal(byDistrict.DeliveryCity, 'sarny-ref');
 
     const byChoice = await resolveNovaPoshtaSettlement('село Березівка', {
       apiKey: 'test-key',
@@ -866,7 +870,7 @@ test('requires a choice for duplicate settlement names and honors district conte
   }
 });
 
-test('uses an oblast written with the settlement when Nova Poshta returns Area fields', async () => {
+test('ranks an oblast but requires confirmation for same-name settlements', async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => ({
     ok: true,
@@ -896,17 +900,19 @@ test('uses an oblast written with the settlement when Nova Poshta returns Area f
   });
 
   try {
-    const settlement = await resolveNovaPoshtaSettlement(
-      'Терешки, Полтавська область',
-      { apiKey: 'test-key', retryBaseDelayMs: 0 }
+    await assert.rejects(
+      () => resolveNovaPoshtaSettlement('Терешки, Полтавська область', {
+        apiKey: 'test-key', retryBaseDelayMs: 0
+      }),
+      (error) => error.message === 'nova_poshta_city_ambiguous' &&
+        error.settlements.length === 2 && /Полтавська/.test(error.settlements[0].Description)
     );
-    assert.equal(settlement.DeliveryCity, 'poltava-tereshky');
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('prefers the only city over a village with the same bare name', async () => {
+test('requires a choice between a city and village with the same name', async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => ({
     ok: true,
@@ -930,11 +936,173 @@ test('prefers the only city over a village with the same bare name', async () =>
   });
 
   try {
-    const settlement = await resolveNovaPoshtaSettlement('Київ', {
-      apiKey: 'test-key',
-      retryBaseDelayMs: 0
+    await assert.rejects(
+      () => resolveNovaPoshtaSettlement('Київ', { apiKey: 'test-key', retryBaseDelayMs: 0 }),
+      (error) => error.message === 'nova_poshta_city_ambiguous' && error.settlements.length === 2
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('requires confirmation of one partial settlement suggestion', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true, status: 200,
+    json: async () => ({ success: true, data: [{ Addresses: [{
+      Ref: 'netishyn-settlement-ref', DeliveryCity: 'netishyn-city-ref',
+      MainDescription: 'Нетішин', Present: 'м. Нетішин, Хмельницька обл.'
+    }] }] })
+  });
+  try {
+    await assert.rejects(
+      () => resolveNovaPoshtaSettlement('Неті', { apiKey: 'test-key', retryBaseDelayMs: 0 }),
+      (error) => error.message === 'nova_poshta_city_ambiguous' &&
+        error.settlements.length === 1 && /Нетішин/.test(error.settlements[0].Description)
+    );
+    const confirmed = await resolveNovaPoshtaSettlement('Неті', {
+      apiKey: 'test-key', retryBaseDelayMs: 0, settlementRef: 'netishyn-settlement-ref'
     });
-    assert.equal(settlement.DeliveryCity, 'kyiv-city-ref');
+    assert.equal(confirmed.DeliveryCity, 'netishyn-city-ref');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('requires confirmation for an explicitly conflicting settlement type or area', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({
+    success: true, data: [{ Addresses: [{ Ref: 'netishyn-settlement-ref', DeliveryCity: 'netishyn-city-ref',
+      MainDescription: 'Нетішин', Present: 'м. Нетішин, Хмельницька обл.', Area: 'Хмельницька' }] }]
+  }) });
+  try {
+    const options = { apiKey: 'test-key', retryBaseDelayMs: 0 };
+    for (const input of ['с. Нетішин', 'Нетішин, Львівська область']) {
+      await assert.rejects(() => resolveNovaPoshtaSettlement(input, options),
+        (error) => error.message === 'nova_poshta_city_ambiguous' && error.settlements.length === 1);
+    }
+    assert.equal((await resolveNovaPoshtaSettlement('Нетішин', options)).Ref, 'netishyn-settlement-ref');
+    assert.equal((await resolveNovaPoshtaSettlement('м. Нетішин, Хмельницька область', options)).Ref, 'netishyn-settlement-ref');
+    assert.equal((await resolveNovaPoshtaSettlement('с. Нетішин', {
+      ...options, settlementRef: 'netishyn-settlement-ref'
+    })).Ref, 'netishyn-settlement-ref');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('city correction drops stale recipient selection without changing sender selection', () => {
+  const initial = { senderSettlementRef: 'sender-ref', recipientSettlementRef: 'old-recipient', weight: 2 };
+  assert.deepEqual(shipmentOptionsForCorrectedCity(initial, 'Київ', 'Нетішин'), {
+    senderSettlementRef: 'sender-ref', weight: 2
+  });
+  assert.equal(initial.recipientSettlementRef, 'old-recipient');
+  assert.equal(shipmentOptionsForCorrectedCity(initial, 'Київ', 'КИЇВ').recipientSettlementRef, 'old-recipient');
+});
+
+test('directory rate-limit backoff respects the shared deadline without retrying indefinitely', async () => {
+  const originalFetch = globalThis.fetch;
+  let count = 0;
+  globalThis.fetch = async () => {
+    count += 1;
+    return { ok: false, status: 429, json: async () => ({ errors: ['Too many requests'] }) };
+  };
+  try {
+    await assert.rejects(() => novaPoshtaCall('AddressGeneral', 'searchSettlements', {}, {
+      apiKey: 'test-key', retryBaseDelayMs: 100, directoryDeadlineAt: Date.now() + 40
+    }), /nova_poshta_directory_timeout/);
+    assert.equal(count, 1);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('empty settlement fallbacks share the same deadline and stop before getSettlements', async () => {
+  const originalFetch = globalThis.fetch;
+  const methods = [];
+  globalThis.fetch = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    methods.push(request.calledMethod);
+    if (methods.length === 2) await new Promise((resolve) => setTimeout(resolve, 30));
+    return { ok: true, status: 200, json: async () => ({ success: true, data: [{ Addresses: [] }] }) };
+  };
+  try {
+    await assert.rejects(() => resolveNovaPoshtaSettlement('Нетішин', {
+      apiKey: 'test-key', retryBaseDelayMs: 0, directoryDeadlineAt: Date.now() + 15
+    }), /nova_poshta_directory_timeout/);
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    assert.deepEqual(methods, ['searchSettlements', 'searchSettlements']);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('directory deadline includes time spent in the shared queue', async () => {
+  const originalFetch = globalThis.fetch;
+  const methods = [];
+  globalThis.fetch = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    methods.push(request.calledMethod);
+    if (request.calledMethod === 'getCounterparties') await new Promise((resolve) => setTimeout(resolve, 60));
+    return { ok: true, status: 200, json: async () => ({ success: true, data: [] }) };
+  };
+  try {
+    const pending = novaPoshtaCall('CounterpartyGeneral', 'getCounterparties', {}, { apiKey: 'test-key' });
+    await assert.rejects(() => novaPoshtaCall('AddressGeneral', 'searchSettlements', {}, {
+      apiKey: 'test-key', directoryDeadlineAt: Date.now() + 15
+    }), /nova_poshta_directory_timeout/);
+    await pending;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(methods, ['getCounterparties']);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('confirmed partial city uses canonical city name for both warehouse lookups', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    requests.push(request);
+    if (request.calledMethod === 'searchSettlements') {
+      return { ok: true, status: 200, json: async () => ({ success: true, data: [{ Addresses: [{
+        Ref: 'netishyn-settlement-ref', DeliveryCity: 'netishyn-city-ref',
+        MainDescription: 'Нетішин', Present: 'м. Нетішин, Хмельницька обл.'
+      }] }] }) };
+    }
+    const correct = request.methodProperties.CityName === 'Нетішин' &&
+      request.methodProperties.CityRef === 'netishyn-city-ref' &&
+      request.methodProperties.SettlementRef === 'netishyn-settlement-ref';
+    return { ok: true, status: 200, json: async () => ({
+      success: true, data: correct ? [{ Ref: 'branch-ref', Number: '1', Description: 'Відділення №1' }] : []
+    }) };
+  };
+  try {
+    const options = { apiKey: 'test-key', retryBaseDelayMs: 0, settlementRef: 'netishyn-settlement-ref' };
+    const list = await listNovaPoshtaWarehouses('Неті', options);
+    const branch = await resolveNovaPoshtaWarehouse('Неті', 'Відділення №1', options);
+    assert.equal(list.length, 1);
+    assert.equal(branch.Ref, 'branch-ref');
+    assert.deepEqual(requests.filter((item) => item.calledMethod === 'getWarehouses')
+      .map((item) => item.methodProperties.CityName), ['Нетішин', 'Нетішин']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('retries one transient directory transport error, but never a TTN write', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    requests.push(request.calledMethod);
+    if (request.calledMethod === 'save' || requests.filter((method) => method === 'searchSettlements').length === 1) {
+      throw new TypeError('fetch failed');
+    }
+    return { ok: true, status: 200, json: async () => ({ success: true, data: [] }) };
+  };
+  try {
+    await novaPoshtaCall('AddressGeneral', 'searchSettlements', { CityName: 'Нетішин' }, {
+      apiKey: 'test-key', retryBaseDelayMs: 0
+    });
+    await assert.rejects(
+      () => novaPoshtaCall('InternetDocument', 'save', {}, { apiKey: 'test-key', retryBaseDelayMs: 0 }),
+      /fetch failed/
+    );
+    assert.deepEqual(requests, ['searchSettlements', 'searchSettlements', 'save']);
   } finally {
     globalThis.fetch = originalFetch;
   }
