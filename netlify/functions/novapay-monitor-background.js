@@ -91,4 +91,10 @@ export function createNovaPayMonitorBackgroundHandler({
 // The -background filename makes this a Netlify Background Function. The
 // scheduled dispatcher receives 202 quickly while this worker can wait for a
 // 120-second NovaPay authentication without the 30-second schedule limit.
-export const handler = createNovaPayMonitorBackgroundHandler();
+// Temporary maintenance bridge. A delayed or retried old dispatch reaching
+// this deployment must not read or rotate credentials or touch order storage.
+// Existing invocations of older deployments are not stopped by this handler.
+export const handler = async () => {
+  console.info('NovaPay maintenance bridge: background paused');
+  return response(200, { ok: true, skipped: 'maintenance_bridge' });
+};

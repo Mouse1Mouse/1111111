@@ -481,4 +481,10 @@ export function createNovaPayMonitorScheduledHandler({
   };
 }
 
-export const handler = createNovaPayMonitorScheduledHandler();
+// Temporary maintenance bridge. Keep the schedule configured, but do not
+// connect to Blobs or dispatch while older background invocations drain.
+// The follow-up release must restore the scheduled handler after the drain.
+export const handler = async () => {
+  console.info('NovaPay maintenance bridge: scheduler paused');
+  return { statusCode: 200, body: JSON.stringify({ ok: true, skipped: 'maintenance_bridge' }) };
+};
