@@ -30,6 +30,11 @@ import {
 } from '../lib/order-extractor.js';
 import { createPackingLabelDocument } from '../lib/packing-label.js';
 import {
+  checkboxReadinessCallback,
+  checkboxReadinessPreviewEnabled,
+  formatCheckboxReadinessPreview
+} from '../lib/checkbox-readiness-preview.js';
+import {
   confirmFiscalReceiptCatalog,
   formatFiscalReceiptDraftHtml,
   prepareFiscalReceiptDraft
@@ -169,6 +174,11 @@ function orderButtons(order) {
   }
   if (order.status === ORDER_STATUSES.AWAITING_NOVAPAY) {
     rows.push([{ text: `💰 Перевірити NovaPay ${money(order.codAmount)}`, callback_data: `novapay_check:${order.id}` }]);
+  }
+  const readinessCallback = checkboxReadinessCallback(order.id);
+  if (checkboxReadinessPreviewEnabled() && order.ttn &&
+      order.status === ORDER_STATUSES.AWAITING_NOVAPAY && readinessCallback) {
+    rows.push([{ text: '🔎 Перевірити картку для Checkbox', callback_data: readinessCallback }]);
   }
   if (order.status === ORDER_STATUSES.READY_FOR_RECEIPT) {
     rows.push([{ text: '🧾 Перевірити чернетку CheckBox', callback_data: `fiscal_preview:${order.id}` }]);
@@ -1626,9 +1636,29 @@ async function handleCallback(bot, callback) {
     return;
   }
 
+  if (action === 'cb_rd' && (!checkboxReadinessPreviewEnabled() ||
+      callbackParts.length !== 2 || !checkboxReadinessCallback(id) ||
+      !Number.isSafeInteger(callback.message?.message_id) || callback.message.message_id <= 0)) {
+    await bot.sendMessage(chatId, 'Локальну перевірку Checkbox вимкнено або дія некоректна. Ця дія не створює чек; наявність і статус чека не перевірено.');
+    return;
+  }
+
   const order = await getOrder(id);
   if (!order) {
     await bot.sendMessage(chatId, 'Замовлення не знайдено.');
+    return;
+  }
+
+  if (action === 'cb_rd') {
+    if (order.id !== id) {
+      await bot.sendMessage(chatId, '⚠️ Дані картки не вдалося надійно зіставити із замовленням. Ця перевірка не створює чек.', {
+        reply_to_message_id: callback.message.message_id
+      });
+      return;
+    }
+    await bot.sendMessage(chatId, formatCheckboxReadinessPreview(order), {
+      reply_to_message_id: callback.message.message_id
+    });
     return;
   }
 
