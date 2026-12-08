@@ -1300,16 +1300,23 @@ test('falls back to the public settlement directory and uses the village Settlem
   };
 
   try {
+    await assert.rejects(() => resolveNovaPoshtaWarehouse('Мала Павлівка', '1', {
+      apiKey: 'business-key', retryBaseDelayMs: 0
+    }), (error) => error.message === 'nova_poshta_city_ambiguous' &&
+      error.settlements.length === 1 && error.settlements[0].Ref === 'mala-pavlivka-settlement-ref');
+    requests.length = 0;
     const warehouse = await resolveNovaPoshtaWarehouse('Мала Павлівка', '1', {
       apiKey: 'business-key',
-      retryBaseDelayMs: 0
+      retryBaseDelayMs: 0,
+      settlementRef: 'mala-pavlivka-settlement-ref'
     });
     assert.equal(warehouse.Number, '1');
-    assert.equal(requests.length, 3);
+    assert.equal(requests.length, 4);
     assert.equal(requests[0].apiKey, 'business-key');
     assert.equal(requests[1].apiKey, '');
-    assert.equal(requests[2].methodProperties.CityRef, 'mala-pavlivka-delivery-city-ref');
-    assert.equal(requests[2].methodProperties.SettlementRef, 'mala-pavlivka-settlement-ref');
+    assert.equal(requests[2].calledMethod, 'getSettlements');
+    assert.equal(requests[3].methodProperties.CityRef, 'mala-pavlivka-delivery-city-ref');
+    assert.equal(requests[3].methodProperties.SettlementRef, 'mala-pavlivka-settlement-ref');
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1365,9 +1372,15 @@ test('uses getSettlements when searchSettlements omits a valid village', async (
   };
 
   try {
+    await assert.rejects(() => resolveNovaPoshtaWarehouse('Мала Павлівка', '1', {
+      apiKey: 'business-key', retryBaseDelayMs: 0
+    }), (error) => error.message === 'nova_poshta_city_ambiguous' &&
+      error.settlements.length === 1 && error.settlements[0].Ref === 'mala-pavlivka-settlement-ref');
+    requests.length = 0;
     const warehouse = await resolveNovaPoshtaWarehouse('Мала Павлівка', '1', {
       apiKey: 'business-key',
-      retryBaseDelayMs: 0
+      retryBaseDelayMs: 0,
+      settlementRef: 'mala-pavlivka-settlement-ref'
     });
     assert.equal(warehouse.Number, '1');
     assert.deepEqual(requests.map((item) => item.calledMethod), [

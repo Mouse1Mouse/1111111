@@ -18,13 +18,14 @@ test('Nova Poshta directory searches cities without exposing the API key', async
   const originalFetch = globalThis.fetch;
   const originalKey = process.env.NOVA_POSHTA_API_KEY;
   process.env.NOVA_POSHTA_API_KEY = 'server-test-key';
-  let upstreamRequest;
+  const upstreamRequests = [];
   globalThis.fetch = async (_url, options) => {
-    upstreamRequest = JSON.parse(options.body);
+    const request = JSON.parse(options.body);
+    upstreamRequests.push(request);
     return {
       ok: true,
       status: 200,
-      json: async () => ({
+      json: async () => request.apiKey ? ({
         success: true,
         data: [{
           Addresses: [{
@@ -33,7 +34,7 @@ test('Nova Poshta directory searches cities without exposing the API key', async
             Extra: 'hidden'
           }]
         }]
-      })
+      }) : ({ success: true, data: [] })
     };
   };
 
@@ -49,10 +50,11 @@ test('Nova Poshta directory searches cities without exposing the API key', async
       ok: true,
       data: [{ Ref: '11111111-1111-1111-1111-111111111111', Description: 'м. Київ, Київська обл.' }]
     });
-    assert.equal(upstreamRequest.apiKey, 'server-test-key');
-    assert.equal(upstreamRequest.modelName, 'AddressGeneral');
-    assert.equal(upstreamRequest.calledMethod, 'searchSettlements');
-    assert.equal(upstreamRequest.methodProperties.CityName, 'Київ');
+    assert.equal(upstreamRequests[0].apiKey, 'server-test-key');
+    assert.equal(upstreamRequests[0].modelName, 'AddressGeneral');
+    assert.equal(upstreamRequests[0].calledMethod, 'searchSettlements');
+    assert.equal(upstreamRequests[0].methodProperties.CityName, 'Київ');
+    assert.ok(upstreamRequests.slice(1).every((request) => request.apiKey === ''));
     assert.equal(result.body.includes('server-test-key'), false);
   } finally {
     globalThis.fetch = originalFetch;

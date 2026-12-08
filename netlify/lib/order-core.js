@@ -407,7 +407,7 @@ export function formatOrderHtml(order, { receiptInstructions = false } = {}) {
     `💰 Повна сума: <b>${order.totalAmount.toFixed(2)} грн</b>`,
     `🏦 Передоплата Monobank: <b>${order.prepaymentAmount.toFixed(2)} грн</b> ${order.prepaymentReceivedAt ? '✅' : '⏳'}`,
     order.codAmount > 0
-      ? `📦 Післяплата NovaPay: <b>${order.codAmount.toFixed(2)} грн</b> ${order.novaPayReceivedAt ? `✅ (зараховано ${Number(order.novaPayNetAmount ?? order.codAmount).toFixed(2)} грн)` : '⏳'}`
+      ? `📦 Післяплата NovaPay: <b>${order.codAmount.toFixed(2)} грн</b> ${order.novaPayReceivedAt ? `✅ (позначено в картці; сума за записом ${Number(order.novaPayNetAmount ?? order.codAmount).toFixed(2)} грн)` : '⏳'}`
       : '📦 Післяплата NovaPay: <b>немає</b> ✅',
     `🚚 ТТН: ${ttn}`,
     `📌 Статус: <b>${escapeHtml(statusLabel(order.status))}</b>`
@@ -420,9 +420,9 @@ export function formatOrderHtml(order, { receiptInstructions = false } = {}) {
       `• Товар: ${escapeHtml(order.itemsSummary)}`,
       `• Повна вартість: ${order.totalAmount.toFixed(2)} грн`,
       `• Передоплата на Monobank: ${order.prepaymentAmount.toFixed(2)} грн`,
-      `• Клієнт сплатив через NovaPay: ${order.codAmount.toFixed(2)} грн`,
-      `• Комісія NovaPay: ${Number(order.novaPayFeeAmount ?? 0).toFixed(2)} грн`,
-      `• На рахунок NovaPay зараховано: ${Number(order.novaPayNetAmount ?? order.codAmount).toFixed(2)} грн`,
+      `• Післяплата NovaPay за даними картки: ${order.codAmount.toFixed(2)} грн`,
+      `• Комісія NovaPay за даними картки: ${Number(order.novaPayFeeAmount ?? 0).toFixed(2)} грн`,
+      `• Сума NovaPay за записом картки: ${Number(order.novaPayNetAmount ?? order.codAmount).toFixed(2)} грн`,
       '• Переказ NovaPay → власний Monobank не є повторною оплатою клієнта.',
       '⚠️ Перед фіскалізацією перевірте номенклатуру та спосіб оплати в CheckBox.'
     );

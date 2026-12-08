@@ -174,7 +174,7 @@ function orderButtons(order) {
     ]);
   }
   if (order.status === ORDER_STATUSES.AWAITING_NOVAPAY) {
-    rows.push([{ text: `💰 Перевірити NovaPay ${money(order.codAmount)}`, callback_data: `novapay_check:${order.id}` }]);
+    rows.push([{ text: `💰 Ручна звірка NovaPay ${money(order.codAmount)}`, callback_data: `novapay_check:${order.id}` }]);
   }
   const readinessCallback = checkboxReadinessCallback(order.id);
   if (checkboxReadinessPreviewEnabled() && order.ttn &&
@@ -2094,20 +2094,23 @@ async function handleCallback(bot, callback) {
     }
     const settlement = calculateNovaPaySettlement(order.codAmount);
     await replaceOrSendMessage(bot, chatId, callback.message?.message_id, [
-      '<b>💰 Перевірка NovaPay</b>',
+      '<b>💰 Ручна звірка NovaPay</b>',
+      '',
+      '⚠️ Бот не перевіряє зарахування в NovaPay. Нижче — розрахункові суми, а не підтвердження оплати.',
       '',
       `Повна сума: <b>${money(order.totalAmount)}</b>`,
       `Передоплата на Monobank: <b>${money(order.prepaymentAmount)}</b>`,
-      `Клієнт сплачує NovaPay: <b>${money(settlement.grossAmount)}</b>`,
-      `Комісія NovaPay 0,5%: <b>${money(settlement.feeAmount)}</b>`,
-      `На рахунок NovaPay зараховується: <b>${money(settlement.netAmount)}</b>`,
+      `Очікувана післяплата NovaPay: <b>${money(settlement.grossAmount)}</b>`,
+      `Розрахункова комісія 0,5%: <b>${money(settlement.feeAmount)}</b>`,
+      `Очікуване зарахування: <b>${money(settlement.netAmount)}</b>`,
       `ТТН: <b>${escapeHtml(order.ttn)}</b>`,
       '',
+      'Перевірте зарахування в кабінеті NovaPay та звірте його з цим замовленням. Підтверджуйте кнопкою лише після ручної перевірки.',
       'Переказ із NovaPay на власний Monobank повторною оплатою не вважається.'
     ].join('\n'), {
       reply_markup: {
         inline_keyboard: [[
-          { text: `✅ Зараховано ${money(settlement.netAmount)}`, callback_data: `novapay_confirm:${id}` },
+          { text: '✅ Звірено вручну', callback_data: `novapay_confirm:${id}` },
           { text: '↩️ Назад', callback_data: `novapay_cancel:${id}` }
         ]]
       }
@@ -2122,7 +2125,7 @@ async function handleCallback(bot, callback) {
   }
   if (action === 'novapay_confirm') {
     if (order.novaPayReceivedAt) {
-      await bot.sendMessage(chatId, '✅ Цю оплату NovaPay уже підтверджено.');
+      await bot.sendMessage(chatId, 'ℹ️ Цю оплату вже позначено в боті вручну. Це не є перевіркою зарахування в NovaPay.');
       return;
     }
     const settlement = calculateNovaPaySettlement(order.codAmount);
@@ -2133,9 +2136,9 @@ async function handleCallback(bot, callback) {
     }));
     await saveOrder(updated);
     await bot.sendMessage(chatId, [
-      `✅ Післяплату ${money(settlement.grossAmount)} через NovaPay підтверджено.`,
-      `Комісія: ${money(settlement.feeAmount)}. На рахунок NovaPay зараховано: ${money(settlement.netAmount)}.`,
-      'Чернетку фіскального чека сформовано на повну суму продажу.'
+      '✅ Зарахування позначено в боті вручну. Бот не перевіряв його в NovaPay.',
+      `Розрахункова післяплата: ${money(settlement.grossAmount)}, комісія: ${money(settlement.feeAmount)}, очікуване зарахування: ${money(settlement.netAmount)}.`,
+      'Сформовано локальну чернетку на повну суму продажу. Це не фіскальний чек і не підтвердження його створення в Checkbox.'
     ].join('\n'));
     await sendOrder(bot, chatId, updated, true);
     return;

@@ -15,6 +15,9 @@ const RETRYABLE_DIRECTORY_METHODS = new Set([
   'AddressGeneral:getWarehouses'
 ]);
 const DIRECTORY_BUDGET_MS = 18000;
+// Supplemental directory matches do not establish that the first page contains
+// every same-named settlement. They always require an explicit operator choice.
+const FALLBACK_SELECTION_REQUIRED = Symbol('fallback-settlement-selection-required');
 
 function withDirectoryDeadline(options) {
   return Number.isFinite(options.directoryDeadlineAt)
@@ -227,48 +230,76 @@ export async function searchNovaPoshtaSettlements(cityValue, options = {}) {
     .filter((item) => item?.DeliveryCity && (item?.Present || item?.MainDescription));
   const response = await novaPoshtaCall('AddressGeneral', 'searchSettlements', methodProperties, options);
   const authenticatedResults = addresses(response);
-  if (authenticatedResults.length || options.allowAnonymousDirectoryFallback === false) {
+  const exactName = city.toLocaleLowerCase('uk-UA');
+  const hasExactName = (items) => items.some((item) =>
+    cleanText(item.MainDescription, 120).toLocaleLowerCase('uk-UA') === exactName
+  );
+  if (hasExactName(authenticatedResults) || options.allowAnonymousDirectoryFallback === false) {
     return authenticatedResults;
   }
 
-  // Nova Poshta can occasionally return an empty settlement list for a valid
-  // business API key while the same public directory request contains the
-  // village. Directory lookups are public, so retry only this read-only call
-  // without the key before reporting that the settlement does not exist.
-  const publicResponse = await novaPoshtaCall('AddressGeneral', 'searchSettlements', methodProperties, {
+  // A nonempty response can still contain only similarly named settlements.
+  // Keep those suggestions, but consult the read-only public directories when
+  // the exact name is absent. Never merge by DeliveryCity: different villages
+  // can share it. A settlement without a Ref is kept as a separate choice.
+  const results = [...authenticatedResults];
+  const refs = new Set(results.map((item) => item.Ref).filter(Boolean));
+  const merge = (items) => {
+    for (const item of items) {
+      if (item.Ref && refs.has(item.Ref)) continue;
+      if (item.Ref) refs.add(item.Ref);
+      const supplemental = { ...item };
+      Object.defineProperty(supplemental, FALLBACK_SELECTION_REQUIRED, { value: true });
+      results.push(supplemental);
+    }
+  };
+  const publicOptions = {
     ...options,
+    // Preserve time for the subsequent warehouse lookup when primary
+    // suggestions already exist; do not extend the original deadline.
+    directoryDeadlineAt: authenticatedResults.length
+      ? Math.min(options.directoryDeadlineAt, Date.now() + 4000)
+      : options.directoryDeadlineAt,
     apiKey: '',
     allowAnonymousApiKey: true,
     allowAnonymousDirectoryFallback: false
-  });
-  const publicResults = addresses(publicResponse);
-  if (publicResults.length) return publicResults;
+  };
+  let fallbackError = null;
+  try {
+    const publicResponse = await novaPoshtaCall('AddressGeneral', 'searchSettlements', methodProperties, publicOptions);
+    merge(addresses(publicResponse));
+  } catch (error) {
+    fallbackError = error;
+  }
 
-  // A second Nova Poshta directory method is required for a small number of
-  // villages that searchSettlements omits on some server/IP combinations.
-  const settlementsResponse = await novaPoshtaCall('AddressGeneral', 'getSettlements', {
-    FindByString: city,
-    Limit: '50',
-    Page: '1'
-  }, {
-    ...options,
-    apiKey: '',
-    allowAnonymousApiKey: true,
-    allowAnonymousDirectoryFallback: false
-  });
-  return settlementsResponse.data
-    .filter((item) => item?.Ref && item?.Description)
-    .map((item) => ({
-      ...item,
-      DeliveryCity: item.DeliveryCity || item.Ref,
-      MainDescription: item.MainDescription || item.Description,
-      Present: item.Present || [
-        item.SettlementTypeDescription,
-        item.Description,
-        item.RegionsDescription ? `${item.RegionsDescription} р-н` : '',
-        item.AreaDescription ? `${item.AreaDescription} обл.` : ''
-      ].filter(Boolean).join(', ')
-    }));
+  // The second directory can contain exact villages omitted by either search.
+  // It shares the same overall deadline and cannot trigger provider writes.
+  try {
+    const settlementsResponse = await novaPoshtaCall('AddressGeneral', 'getSettlements', {
+      FindByString: city,
+      Limit: '50',
+      Page: '1'
+    }, publicOptions);
+    merge(settlementsResponse.data
+      .filter((item) => item?.Ref && item?.Description)
+      .map((item) => ({
+        ...item,
+        MainDescription: item.MainDescription || item.Description,
+        Present: item.Present || [
+          item.SettlementTypeDescription,
+          item.Description,
+          item.RegionsDescription ? `${item.RegionsDescription} р-н` : '',
+          item.AreaDescription ? `${item.AreaDescription} обл.` : ''
+        ].filter(Boolean).join(', ')
+      })));
+  } catch (error) {
+    fallbackError ||= error;
+  }
+  // A failed supplementary lookup must not erase already available choices.
+  // With no results, propagate the failure instead of saying the village does
+  // not exist. A successful empty directory still correctly returns [].
+  if (!results.length && fallbackError) throw fallbackError;
+  return results;
 }
 
 function settlementTypePrefix(value) {
@@ -363,7 +394,7 @@ export async function resolveNovaPoshtaSettlement(cityValue, options = {}) {
   const contextMatches = !contextTokens.length || (
     exact.length === 1 && settlementContextScore(exact[0], cityValue) === contextTokens.length
   );
-  if (exact.length === 1 && contextMatches &&
+  if (exact.length === 1 && !exact[0][FALLBACK_SELECTION_REQUIRED] && contextMatches &&
       (!requestedType || !resultType || requestedType === resultType)) return exact[0];
 
   // A partial/incorrect name or duplicate exact names require a human choice,
@@ -381,14 +412,24 @@ export async function resolveNovaPoshtaSettlement(cityValue, options = {}) {
   throw error;
 }
 
+function warehouseLocationProperties(settlement) {
+  if (!settlement.DeliveryCity) {
+    // getSettlements can provide a valid settlement Ref without a delivery
+    // city Ref. They are distinct identifiers and must not be interchanged.
+    return { SettlementRef: settlement.Ref };
+  }
+  return {
+    CityRef: settlement.DeliveryCity,
+    SettlementRef: settlement.Ref,
+    CityName: recipientCityName(settlement.MainDescription || settlement.Description || settlement.Present)
+  };
+}
+
 export async function listNovaPoshtaWarehouses(cityValue, options = {}) {
   options = withDirectoryDeadline(options);
   const settlement = await resolveNovaPoshtaSettlement(cityValue, options);
-  const city = recipientCityName(settlement.MainDescription || settlement.Description || settlement.Present);
   const response = await novaPoshtaCall('AddressGeneral', 'getWarehouses', {
-    CityRef: settlement.DeliveryCity,
-    SettlementRef: settlement.Ref,
-    CityName: city,
+    ...warehouseLocationProperties(settlement),
     Page: '1',
     Limit: '500',
     Language: 'UA'
@@ -478,12 +519,9 @@ export async function resolveNovaPoshtaWarehouse(cityValue, queryValue, options 
   const query = cleanText(queryValue, 180);
   if (!requestedCity || !query) throw new Error('nova_poshta_destination_missing');
   const settlement = await resolveNovaPoshtaSettlement(cityValue, options);
-  const city = recipientCityName(settlement.MainDescription || settlement.Description || settlement.Present);
   const number = requestedWarehouseNumber(query);
   const baseProperties = {
-    CityRef: settlement.DeliveryCity,
-    SettlementRef: settlement.Ref,
-    CityName: city,
+    ...warehouseLocationProperties(settlement),
     Page: '1',
     Limit: '50',
     Language: 'UA'
