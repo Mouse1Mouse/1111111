@@ -1981,25 +1981,30 @@ async function handleCallback(bot, callback) {
         formatOrderHtml(updated)
       ].filter(Boolean).join('\n'), { reply_markup: orderButtons(updated) });
     } catch (error) {
-      await logBotError(chatId, 'nova_poshta', error, order, { shipmentDescription: shipment?.description });
+      try {
+        await logBotError(chatId, 'nova_poshta', error, order, { shipmentDescription: shipment?.description });
+      } catch {
+        // A logging failure must never release the claim or suppress the warning.
+      }
       if (createdWaybill?.ttn) {
         try {
           await completeAction('create-ttn', id, { ttn: createdWaybill.ttn, ref: createdWaybill.ref });
         } catch {
           // The original lock remains and prevents a duplicate TTN.
         }
-      } else {
-        await releaseAction('create-ttn', id);
       }
-      await saveSession(chatId, { ...activeSession, mode: 'confirm_nova_poshta_ttn', updatedAt: new Date().toISOString() });
+      // The carrier may have received the request even if its response was
+      // lost. Keep the claim and require operator verification; a failed
+      // session cleanup must not prevent the warning from being shown.
+      try { await clearSession(chatId); } catch {}
       await replaceOrSendMessage(
         bot,
         chatId,
         messageId,
         createdWaybill?.ttn
-          ? `⚠️ Нова пошта створила ТТН <b>${escapeHtml(createdWaybill.ttn)}</b>, але бот не зміг зберегти її в замовленні. Другу ТТН заблоковано — введіть цей номер вручну.`
-          : `${shipmentPreviewHtml(shipment)}\n\n❌ ${escapeHtml(shipmentErrorText(error))}`,
-        { reply_markup: createdWaybill?.ttn ? orderButtons(order) : shipmentPreviewKeyboard(shipment) }
+          ? `⚠️ Нова пошта повернула ТТН <b>${escapeHtml(createdWaybill.ttn)}</b>, але подальша обробка завершилася помилкою. Перевірте, чи є цей номер у картці; якщо немає — звірте дані в кабінеті Нової пошти та введіть його вручну. Не створюйте другу ТТН.`
+          : '⚠️ Результат створення ТТН невідомий. Не повторюйте створення: перевірте накладні в кабінеті Нової пошти. Якщо ТТН уже є, звірте отримувача, замовлення, суму і час створення та введіть її вручну; якщо немає — уточніть результат у підтримки Нової пошти.',
+        { reply_markup: { inline_keyboard: [[{ text: '✍️ Ввести ТТН вручну', callback_data: `ttn:${id}` }]] } }
       );
     }
     return;

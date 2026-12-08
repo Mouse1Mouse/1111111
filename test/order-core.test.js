@@ -1581,33 +1581,28 @@ test('builds a Nova Poshta waybill with the exact NovaPay COD balance', () => {
   assert.equal(fullyPaidPayload.InfoRegClientBarcodes, 'Рожевий 567');
 });
 
-test('retries a rejected Nova Poshta cargo description with the safe category', async () => {
+test('does not retry a rejected Nova Poshta cargo description', async () => {
   const originalFetch = globalThis.fetch;
   const documentProperties = [];
   globalThis.fetch = async (_url, options) => {
     const request = JSON.parse(options.body);
     documentProperties.push(request.methodProperties);
-    const rejected = documentProperties.length === 1;
     return {
       ok: true,
       status: 200,
-      json: async () => rejected
-        ? { success: false, data: [], errors: ['Description is not valid'], warnings: [] }
-        : { success: true, data: [{ IntDocNumber: '20450000000001', Ref: 'ttn-ref', CostOnSite: '120', EstimatedDeliveryDate: '11.08.2026' }], errors: [], warnings: [] }
+      json: async () => ({ success: false, data: [], errors: ['Description is not valid'], warnings: [] })
     };
   };
   try {
-    const waybill = await createNovaPoshtaWaybill({
+    await assert.rejects(() => createNovaPoshtaWaybill({
       recipientName: 'Ірина Мелентьєва', recipientPhone: '380991318125', recipientCityName: 'Кривий Ріг', customerOrderNumber: '633',
       warehouseNumber: '26184', totalAmount: 5050, codAmount: 0, weight: 2,
       dimensions: { length: 44, width: 34, height: 5 }, seatsAmount: 1,
       description: '№633 Простирадло на резинці 5шт', deliveryPayer: 'Recipient',
       sender: { cityRef: 'city-ref', ref: 'sender-ref', addressRef: 'address-ref', contactRef: 'contact-ref', phone: '380501234567' }
-    }, { apiKey: 'test-key', retryBaseDelayMs: 0 });
-    assert.equal(waybill.ttn, '20450000000001');
+    }, { apiKey: 'test-key', retryBaseDelayMs: 0 }));
     assert.deepEqual(documentProperties.map(({ Description, InfoRegClientBarcodes }) => ({ Description, InfoRegClientBarcodes })), [
-      { Description: '№633 Простирадло на резинці 5шт', InfoRegClientBarcodes: '№633 Простирадло на резинці 5шт' },
-      { Description: 'Постільна білизна 633', InfoRegClientBarcodes: 'Постільна білизна 633' }
+      { Description: '№633 Простирадло на резинці 5шт', InfoRegClientBarcodes: '№633 Простирадло на резинці 5шт' }
     ]);
   } finally {
     globalThis.fetch = originalFetch;

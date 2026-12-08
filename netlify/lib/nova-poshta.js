@@ -77,6 +77,7 @@ function isRateLimitResponse(result, data) {
 async function novaPoshtaCallWithRetry(modelName, calledMethod, methodProperties = {}, options = {}) {
   const key = apiKey(options.apiKey, options.allowAnonymousApiKey === true);
   const isDirectoryLookup = RETRYABLE_DIRECTORY_METHODS.has(`${modelName}:${calledMethod}`);
+  const isWaybillWrite = modelName === 'InternetDocumentGeneral' && calledMethod === 'save';
   const retryBaseDelayMs = Number.isFinite(Number(options.retryBaseDelayMs))
     ? Math.max(0, Number(options.retryBaseDelayMs))
     : 1500;
@@ -88,7 +89,8 @@ async function novaPoshtaCallWithRetry(modelName, calledMethod, methodProperties
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
         body: JSON.stringify({ apiKey: key, modelName, calledMethod, methodProperties }),
-        redirect: 'follow',
+        // Never replay a waybill write or forward its API key to a redirect.
+        redirect: isWaybillWrite ? 'error' : 'follow',
         // Two directory attempts must fit the normal function time limit.
         signal: AbortSignal.timeout(timeoutMs)
       });
@@ -108,6 +110,9 @@ async function novaPoshtaCallWithRetry(modelName, calledMethod, methodProperties
     if (result.ok && data?.success === true) {
       return { data: Array.isArray(data.data) ? data.data : [], warnings: data.warnings || [] };
     }
+    // Neither an HTTP error nor a provider validation/rate-limit response is
+    // proof that a write did not happen. Never automatically repeat a save.
+    if (isWaybillWrite) throw safeApiError(data, 'nova_poshta_api_failed');
     if (!isRateLimitResponse(result, data)) throw safeApiError(data, 'nova_poshta_api_failed');
     if (attempt === 3) throw safeApiError(data, 'nova_poshta_rate_limited');
     const delayMs = retryBaseDelayMs * (2 ** attempt);
@@ -647,31 +652,7 @@ export function buildInternetDocumentPayload(shipment, date = new Date()) {
 
 export async function createNovaPoshtaWaybill(shipment, options = {}) {
   const payload = buildInternetDocumentPayload(shipment);
-  let response;
-  try {
-    response = await novaPoshtaCall('InternetDocumentGeneral', 'save', payload, options);
-  } catch (error) {
-    // Nova Poshta occasionally rejects a perfectly ordinary dynamic cargo
-    // description with only the generic "Description is not valid" reply.
-    // A single retry with our registered generic product category lets the
-    // operator continue without re-entering the whole order. This happens
-    // only after a rejected response, so it cannot create a second TTN.
-    if (cleanText(error?.publicMessage, 180).toLowerCase() !== 'description is not valid') throw error;
-    const orderNumber = cleanText(shipment?.customerOrderNumber || shipment?.orderId, 40)
-      .replace(/\D/gu, '')
-      .slice(0, 12);
-    const fallbackDescription = cleanText(`Постільна білизна${orderNumber ? ` ${orderNumber}` : ''}`, 36);
-    const fallbackPayload = {
-      ...payload,
-      Description: fallbackDescription,
-      InfoRegClientBarcodes: fallbackDescription
-    };
-    console.warn('nova_poshta_description_fallback', JSON.stringify({
-      attemptedDescription: payload.Description,
-      fallbackDescription: fallbackPayload.Description
-    }));
-    response = await novaPoshtaCall('InternetDocumentGeneral', 'save', fallbackPayload, options);
-  }
+  const response = await novaPoshtaCall('InternetDocumentGeneral', 'save', payload, options);
   const document = response.data[0];
   if (!document?.IntDocNumber || !document?.Ref) throw new Error('nova_poshta_waybill_missing');
   return {
