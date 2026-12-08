@@ -29,6 +29,7 @@ import {
   normalizeExtractedDraft
 } from '../lib/order-extractor.js';
 import { createPackingLabelDocument } from '../lib/packing-label.js';
+import { claimWaybillAction } from '../lib/nova-poshta-claim.js';
 import {
   checkboxReadinessCallback,
   checkboxReadinessPreviewEnabled,
@@ -1933,8 +1934,15 @@ async function handleCallback(bot, callback) {
       '⏳ Створюю ТТН у бізнес-кабінеті Нової пошти…',
       { reply_markup: { inline_keyboard: [] } }
     );
-    const claimed = await claimAction('create-ttn', id);
-    if (!claimed) {
+    const claim = await claimWaybillAction(id);
+    if (claim.kind === 'claim_unverified') {
+      await clearSession(chatId);
+      await replaceOrSendMessage(bot, chatId, messageId,
+        '⚠️ Не вдалося підтвердити блокування для створення ТТН. Цей запит до Нової пошти не надіслано. Перш ніж повторювати, перевірте накладні в її кабінеті.',
+        { reply_markup: { inline_keyboard: [[{ text: '✍️ Ввести ТТН вручну', callback_data: `ttn:${id}` }]] } });
+      return;
+    }
+    if (claim.kind !== 'claimed') {
       const existingAction = await getAction('create-ttn', id);
       const currentOrder = await getOrder(id);
       const actionTtn = existingAction?.ttn || currentOrder?.ttn;
@@ -1944,7 +1952,7 @@ async function handleCallback(bot, callback) {
         messageId,
         actionTtn
           ? `${formatOrderHtml(currentOrder || order)}\n\n✅ ТТН уже створено: <b>${escapeHtml(actionTtn)}</b>`
-          : '⏳ Створення ТТН уже виконується. Повторне натискання не створить другу накладну.',
+          : '⚠️ Попереднє створення ТТН виконується або його результат невідомий. Не запускайте повторно: перевірте накладні в кабінеті Нової пошти.',
         { reply_markup: actionTtn ? orderButtons(currentOrder || order) : { inline_keyboard: [] } }
       );
       return;
