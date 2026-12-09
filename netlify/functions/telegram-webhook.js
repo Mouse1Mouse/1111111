@@ -159,7 +159,7 @@ async function getSessionForInput(chatId) {
 function orderButtons(order) {
   const rows = [];
   if (order.status === ORDER_STATUSES.AWAITING_PREPAYMENT) {
-    rows.push([{ text: `✅ Monobank отримав ${money(order.prepaymentAmount)}`, callback_data: `prepaid:${order.id}` }]);
+    rows.push([{ text: `✅ Позначити передоплату вручну ${money(order.prepaymentAmount)}`, callback_data: `prepaid:${order.id}` }]);
   }
   if ([ORDER_STATUSES.READY_TO_SHIP, ORDER_STATUSES.AWAITING_NOVAPAY].includes(order.status) && !order.ttn) {
     if (isNovaPoshtaConfigured()) {
@@ -2068,7 +2068,7 @@ async function handleCallback(bot, callback) {
       [
         formatOrderHtml(updated),
         '',
-        `✅ Передоплату ${money(updated.prepaymentAmount)} на рахунку Monobank підтверджено.`,
+        `✅ Передоплату ${money(updated.prepaymentAmount)} вручну позначено в картці. Ця дія не перевіряє банк і не створює чек Checkbox.`,
         '<b>🚚 Створити ТТН зараз?</b>'
       ].join('\n'),
       {

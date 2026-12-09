@@ -405,7 +405,10 @@ export function formatOrderHtml(order, { receiptInstructions = false } = {}) {
     ...(order.color ? [`🎨 Колір для ТТН: ${escapeHtml(order.color)}`] : []),
     `🛏 ${escapeHtml(order.itemsSummary)}`,
     `💰 Повна сума: <b>${order.totalAmount.toFixed(2)} грн</b>`,
-    `🏦 Передоплата Monobank: <b>${order.prepaymentAmount.toFixed(2)} грн</b> ${order.prepaymentReceivedAt ? '✅' : '⏳'}`,
+    `🏦 Передоплата Monobank: <b>${order.prepaymentAmount.toFixed(2)} грн</b> ${order.prepaymentReceivedAt ? '✅ (позначено в картці)' : '⏳'}`,
+    ...(order.status === ORDER_STATUSES.AWAITING_PREPAYMENT ? [
+      '⚠️ Перевірте переказ у Monobank і звірте замовлення. Ця кнопка не перевіряє банк і лише ставить позначку.'
+    ] : []),
     order.codAmount > 0
       ? `📦 Післяплата NovaPay: <b>${order.codAmount.toFixed(2)} грн</b> ${order.novaPayReceivedAt ? `✅ (позначено в картці; сума за записом ${Number(order.novaPayNetAmount ?? order.codAmount).toFixed(2)} грн)` : '⏳'}`
       : '📦 Післяплата NovaPay: <b>немає</b> ✅',
