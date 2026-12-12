@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { handler } from '../netlify/functions/telegram-webhook.js';
 import { applyVerifiedMonobankCredit, createOrder } from '../netlify/lib/order-core.js';
@@ -8,6 +9,7 @@ const ORDER_A = 'MIVA-MONO-TEST-A';
 const ORDER_B = 'MIVA-MONO-TEST-B';
 const BANK_ACCOUNT = 'synthetic/account=';
 const FOP_IBAN = 'UA599999990000000000000000001';
+const FOP_IBAN_FINGERPRINT = `sha256:${createHash('sha256').update(FOP_IBAN, 'ascii').digest('hex')}`;
 const BANK_TOKEN = 'synthetic-bank-statement-token';
 const BANK_REF = 'synthetic-receipt-number';
 const BANK_ID = '+synthetic/transaction=';
@@ -19,7 +21,7 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     TELEGRAM_BOT_TOKEN: 'synthetic-bot-token',
     TELEGRAM_WEBHOOK_SECRET: 'synthetic-webhook-secret', MIVA_MONOBANK_PREPAYMENT: 'enabled',
     MONOBANK_STATEMENT_TOKEN: BANK_TOKEN, MONOBANK_STATEMENT_ACCOUNT_ID: undefined,
-    MONOBANK_STATEMENT_FOP_IBAN: FOP_IBAN,
+    MONOBANK_STATEMENT_FOP_IBAN: FOP_IBAN_FINGERPRINT,
     MONOBANK_TOKEN: 'synthetic-merchant-token', MIVA_MONOBANK_BLOBS_UNCACHED_URL: undefined,
     NETLIFY_BLOBS_CONTEXT: undefined };
   const before = Object.fromEntries(Object.keys(settings).map((name) => [name, process.env[name]]));
@@ -203,7 +205,8 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     }).readVerifiedMonobankPrepayment(ORDER_A, shipped);
     assert.equal(binding.kind, 'bound');
     const payload = JSON.stringify(messages);
-    for (const secret of [BANK_ID, BANK_REF, BANK_TOKEN, SITE_BLOBS_TOKEN, 'synthetic private bank detail', BANK_ACCOUNT, FOP_IBAN]) {
+    for (const secret of [BANK_ID, BANK_REF, BANK_TOKEN, SITE_BLOBS_TOKEN, 'synthetic private bank detail',
+      BANK_ACCOUNT, FOP_IBAN, FOP_IBAN_FINGERPRINT]) {
       assert.ok(!payload.includes(secret));
     }
   } finally {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
   MonobankIbanPrepaymentError, resolveMonobankFopAccountId, verifyMonobankIbanPrepayment
@@ -56,6 +57,7 @@ function syntheticIban(number) {
 
 const FOP_IBAN = syntheticIban(1);
 const OTHER_IBAN = syntheticIban(2);
+const fingerprint = iban => `sha256:${createHash('sha256').update(iban, 'ascii').digest('hex')}`;
 const fopRow = (patch = {}) => ({
   id: ACCOUNT, iban: FOP_IBAN, type: 'fop', currencyCode: 980, balance: 1234567,
   ...patch
@@ -93,7 +95,8 @@ test('resolves only the exact FOP UAH IBAN and returns just its opaque statement
 test('rejects invalid IBANs locally without a bank request', async () => {
   let attempts = 0;
   for (const fopIban of [undefined, '', FOP_IBAN.slice(0, -1), `${FOP_IBAN.slice(0, -1)}7`,
-    `UA00${FOP_IBAN.slice(4)}`, FOP_IBAN.replace('UA', 'GB'), `prefix:${FOP_IBAN}`, 980]) {
+    `UA00${FOP_IBAN.slice(4)}`, FOP_IBAN.replace('UA', 'GB'), `prefix:${FOP_IBAN}`, 980,
+    fingerprint(FOP_IBAN).slice(0, -1), `sha256:${'A'.repeat(64)}`, `${fingerprint(FOP_IBAN)}\n`]) {
     await assert.rejects(resolveMonobankFopAccountId({ statementToken: TOKEN, fopIban }, {
       fetchImpl: async () => { attempts++; return statement({ accounts: [fopRow()] }); }
     }), hasAccountCode('not_configured'));
@@ -102,6 +105,21 @@ test('rejects invalid IBANs locally without a bank request', async () => {
     fetchImpl: async () => { attempts++; return statement({ accounts: [fopRow()] }); }
   }), hasAccountCode('not_configured'));
   assert.equal(attempts, 0);
+});
+
+test('fingerprint mode matches a normalized, checked IBAN on a UAH FOP account only', async () => {
+  const input = { statementToken: TOKEN, fopIban: fingerprint(FOP_IBAN) };
+  const normalizedAtBank = `  ${FOP_IBAN.toLowerCase().match(/.{1,4}/gu).join(' ')}  `;
+  assert.equal(await resolveMonobankFopAccountId(input, fromRows({ accounts: [fopRow({ iban: normalizedAtBank })] })), ACCOUNT);
+  for (const payload of [
+    { accounts: [fopRow({ iban: OTHER_IBAN })] }, { accounts: [fopRow({ type: 'black' })] },
+    { accounts: [fopRow({ currencyCode: 840 })] }, { accounts: [], jars: [fopRow()] }
+  ]) await assert.rejects(resolveMonobankFopAccountId(input, fromRows(payload)), hasAccountCode('not_found'));
+  await assert.rejects(resolveMonobankFopAccountId(input, fromRows({ accounts: [fopRow(), fopRow({ id: 'alternate' })] })),
+    hasAccountCode('ambiguous'));
+  const badCheckDigits = `UA00${FOP_IBAN.slice(4)}`;
+  await assert.rejects(resolveMonobankFopAccountId({ ...input, fopIban: fingerprint(badCheckDigits) },
+    fromRows({ accounts: [fopRow({ iban: badCheckDigits })] })), hasAccountCode('not_found'));
 });
 
 test('does not guess by account count, default ID, currency coercion, or alternate account kind', async () => {

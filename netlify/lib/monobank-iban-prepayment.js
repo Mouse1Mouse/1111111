@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { exactKopecks } from './exact-kopecks.js';
 import { ORDER_STATUSES } from './order-core.js';
 import { parseUniqueJson } from './parse-unique-json.js';
@@ -104,15 +105,27 @@ function ukrainianIban(value) {
   return BigInt(`${iban.slice(4)}3010${iban.slice(2, 4)}`) % 97n === 1n ? iban : null;
 }
 
-/** Use the explicitly entered FOP IBAN to obtain a statement account ID.
+function ibanFingerprint(iban) {
+  return createHash('sha256').update(iban, 'ascii').digest('hex');
+}
+
+function configuredIbanFingerprint(value) {
+  if (typeof value !== 'string' || value.length > 80) return null;
+  const [, digest] = value.match(/^sha256:([a-f0-9]{64})$/u) ?? [];
+  if (digest && value.length === 71) return digest;
+  const iban = ukrainianIban(value);
+  return iban ? ibanFingerprint(iban) : null;
+}
+
+/** Use the explicitly configured FOP IBAN or its SHA-256 fingerprint to obtain a statement account ID.
  * This is one authenticated, read-only client-info request, not a balance
  * lookup or account listing exposed to operators. Ignore jars and never use
  * a default account, a partial IBAN, or the only FOP row as a fallback.
  */
 export async function resolveMonobankFopAccountId(input = {}, { fetchImpl = globalThis.fetch } = {}) {
   const { statementToken, fopIban } = record(input) ? input : {};
-  const iban = ukrainianIban(fopIban);
-  if (!matches(statementToken, TOKEN) || !iban || typeof fetchImpl !== 'function') {
+  const fingerprint = configuredIbanFingerprint(fopIban);
+  if (!matches(statementToken, TOKEN) || !fingerprint || typeof fetchImpl !== 'function') {
     failAccount('not_configured');
   }
 
@@ -145,7 +158,10 @@ export async function resolveMonobankFopAccountId(input = {}, { fetchImpl = glob
     }
     accounts.push(...list);
   }
-  const matching = accounts.filter((row) => ukrainianIban(row.iban) === iban);
+  const matching = accounts.filter((row) => {
+    const bankIban = ukrainianIban(row.iban);
+    return bankIban && ibanFingerprint(bankIban) === fingerprint;
+  });
   if (matching.length > 1) failAccount('ambiguous');
   const [target] = matching;
   if (!target || target.type !== 'fop' || target.currencyCode !== 980) failAccount('not_found');
