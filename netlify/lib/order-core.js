@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { exactKopecks } from './exact-kopecks.js';
 
 const ORDER_PREFIX = 'MIVA-IG';
 export const NOVAPAY_COMMISSION_RATE = 0.005;
@@ -214,6 +215,9 @@ export function updateOrderDetails(order, changes, now = new Date().toISOString(
     chatId: order.createdByChatId
   });
   const prepaymentChanged = validated.prepaymentAmount !== order.prepaymentAmount;
+  if (order.monobankPrepaymentEvidence && (prepaymentChanged || validated.totalAmount !== order.totalAmount)) {
+    throw new Error('Після звірки Monobank зміну сум потрібно перевірити окремо.');
+  }
   const updated = {
     ...order,
     customerName: validated.customerName,
@@ -266,6 +270,57 @@ export function markPrepaymentReceived(order, amount, now = new Date().toISOStri
     prepaymentReceivedAt: order.prepaymentReceivedAt || payment.receivedAt || now,
     updatedAt: now
   };
+  updated.status = deriveStatus(updated);
+  return updated;
+}
+
+const MONOBANK_ID = /^[A-Za-z0-9+/_-][A-Za-z0-9+/_=:.\-]{0,119}$/u;
+const MONOBANK_ELIGIBLE = new Set([ORDER_STATUSES.AWAITING_PREPAYMENT,
+  ORDER_STATUSES.READY_TO_SHIP, ORDER_STATUSES.AWAITING_NOVAPAY]);
+
+function canonicalPaymentTime(value) {
+  if (typeof value !== 'string') return NaN;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value ? ms : NaN;
+}
+
+export function canBindMonobankPrepayment(order) {
+  if (!order || order.source !== 'instagram' || order.prepaymentSource !== 'monobank_iban' ||
+      !MONOBANK_ELIGIBLE.has(order.status) || order.closedAt || order.cancelledAt ||
+      order.receiptNumber || order.receiptCreatedAt || order.fiscalReceipt || order.checkboxDelivery ||
+      order.novaPayReceivedAt || order.novaPaySettledAt || order.novaPayTransactionId) return false;
+  const total = exactKopecks(order.totalAmount);
+  const advance = exactKopecks(order.prepaymentAmount);
+  const cod = exactKopecks(order.codAmount);
+  return advance > 0 && cod > 0 && total > 0 && BigInt(advance) + BigInt(cod) === BigInt(total);
+}
+
+/** Local card projection, not a way to verify a bank response or issue a check.
+ * Use only evidence obtained from the statement adapter + durable binding. */
+export function applyVerifiedMonobankCredit(order, evidence) {
+  const received = canonicalPaymentTime(evidence?.receivedAt);
+  const verified = canonicalPaymentTime(evidence?.verifiedAt);
+  const created = canonicalPaymentTime(order?.createdAt);
+  const previous = order?.monobankPrepaymentEvidence;
+  if (!canBindMonobankPrepayment(order) || evidence?.orderId !== order.id ||
+      typeof evidence.transactionId !== 'string' || !MONOBANK_ID.test(evidence.transactionId) ||
+      typeof evidence.accountId !== 'string' || !MONOBANK_ID.test(evidence.accountId) ||
+      (order.prepaymentTransactionId && order.prepaymentTransactionId !== evidence.transactionId) ||
+      (previous && (previous.accountId !== evidence.accountId || previous.transactionId !== evidence.transactionId)) ||
+      evidence.confirmed !== true || evidence.status !== 'completed' || evidence.direction !== 'credit' ||
+      evidence.currency !== 'UAH' || evidence.source !== 'monobank_iban' ||
+      evidence.amountKopecks !== exactKopecks(order.prepaymentAmount) ||
+      typeof evidence.reviewedBy !== 'string' || !/^\d{1,20}$/u.test(evidence.reviewedBy) ||
+      !Number.isSafeInteger(created) || !Number.isSafeInteger(received) || !Number.isSafeInteger(verified) ||
+      received < Math.floor(created / 1000) * 1000 || received > verified) {
+    throw new Error('monobank_card_evidence_mismatch');
+  }
+  const { orderId, accountId, transactionId, amountKopecks, currency, direction, status, source, confirmed,
+    receivedAt, verifiedAt, reviewedBy } = evidence;
+  const updated = { ...order, prepaymentReceivedAt: receivedAt, prepaymentTransactionId: transactionId,
+    prepaymentReceivedAmount: amountKopecks / 100,
+    monobankPrepaymentEvidence: { orderId, accountId, transactionId, amountKopecks, currency, direction, status,
+      source, confirmed, receivedAt, verifiedAt, reviewedBy } };
   updated.status = deriveStatus(updated);
   return updated;
 }
@@ -405,7 +460,8 @@ export function formatOrderHtml(order, { receiptInstructions = false } = {}) {
     ...(order.color ? [`🎨 Колір для ТТН: ${escapeHtml(order.color)}`] : []),
     `🛏 ${escapeHtml(order.itemsSummary)}`,
     `💰 Повна сума: <b>${order.totalAmount.toFixed(2)} грн</b>`,
-    `🏦 Передоплата Monobank: <b>${order.prepaymentAmount.toFixed(2)} грн</b> ${order.prepaymentReceivedAt ? '✅ (позначено в картці)' : '⏳'}`,
+    `🏦 Передоплата Monobank: <b>${order.prepaymentAmount.toFixed(2)} грн</b> ${order.monobankPrepaymentEvidence?.confirmed === true
+      ? '✅ звірено з випискою' : order.prepaymentReceivedAt ? '✅ (позначено в картці)' : '⏳'}`,
     ...(order.status === ORDER_STATUSES.AWAITING_PREPAYMENT ? [
       '⚠️ Перевірте переказ у Monobank і звірте замовлення. Ця кнопка не перевіряє банк і лише ставить позначку.'
     ] : []),

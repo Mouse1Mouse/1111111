@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  MonobankIbanPrepaymentError, resolveMonobankFopAccountId, verifyMonobankIbanPrepayment
+} from '../netlify/lib/monobank-iban-prepayment.js';
+import { createOrder } from '../netlify/lib/order-core.js';
+
+const CREATED = '2026-12-01T10:00:00.000Z';
+const POSTED = '2026-12-01T10:04:00.000Z';
+const NOW = '2026-12-01T10:06:00.000Z';
+const TRANSACTION = '+sample/bank/credit=';
+const RECEIPT_REFERENCE = 'MOCK-BANK-RECEIPT-123';
+const ACCOUNT = 'mock+account/id=';
+const TOKEN = 'mock-statement-token-not-real';
+const unix = (iso) => Date.parse(iso) / 1000;
+
+function fixture() {
+  const order = createOrder({
+    id: 'TEST-MIVA-ORDER', customerName: 'Synthetic Test', phone: '+380671234567',
+    itemsSummary: 'Комплект євро', totalAmount: 1800, prepaymentAmount: 200
+  }, { now: CREATED });
+  return {
+    order, reference: TRANSACTION, statementToken: TOKEN, statementAccountId: ACCOUNT, now: NOW,
+    operatorAttestation: {
+      orderId: order.id, accountId: ACCOUNT, reference: TRANSACTION, amountKopecks: 20000,
+      source: 'monobank_iban', confirmed: true, confirmedBy: 'test:operator', confirmedAt: NOW
+    }
+  };
+}
+
+function row(patch = {}) {
+  return {
+    id: TRANSACTION, receiptId: RECEIPT_REFERENCE, time: unix(POSTED),
+    hold: false, amount: 20000, operationAmount: 20000, currencyCode: 980,
+    counterName: 'synthetic bank-only value', comment: 'arbitrary text',
+    ...patch
+  };
+}
+
+function statement(rows) {
+  return new Response(JSON.stringify(rows), { headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+}
+
+const fromRows = (rows) => ({ fetchImpl: async () => statement(rows) });
+const hasCode = (suffix) => (err) => err instanceof MonobankIbanPrepaymentError &&
+  err.code === `monobank_statement_${suffix}` && err.message === err.code;
+
+const hasAccountCode = (suffix) => (err) => err instanceof MonobankIbanPrepaymentError &&
+  err.code === `monobank_account_${suffix}` && err.message === err.code;
+
+function syntheticIban(number) {
+  // Deliberately non-bank code, but matching Ukrainian length and check digits.
+  const bban = String(number).padStart(25, '0');
+  return `UA${String(98n - BigInt(`${bban}301000`) % 97n).padStart(2, '0')}${bban}`;
+}
+
+const FOP_IBAN = syntheticIban(1);
+const OTHER_IBAN = syntheticIban(2);
+const fopRow = (patch = {}) => ({
+  id: ACCOUNT, iban: FOP_IBAN, type: 'fop', currencyCode: 980, balance: 1234567,
+  ...patch
+});
+
+test('resolves only the exact FOP UAH IBAN and returns just its opaque statement ID', async () => {
+  const fopIban = `  ${FOP_IBAN.toLowerCase().match(/.{1,4}/gu).join('\u00a0')}  `;
+  const calls = [];
+  const id = await resolveMonobankFopAccountId({ statementToken: TOKEN, fopIban }, {
+    fetchImpl: async (url, opts) => {
+      calls.push({ url, opts });
+      return statement({
+        accounts: [fopRow({ id: 'personal', iban: OTHER_IBAN, type: 'black' })],
+        managedClients: [{ accounts: [fopRow()] }],
+        jars: [fopRow({ id: 'jar' })]
+      });
+    }
+  });
+  assert.equal(id, ACCOUNT);
+  assert.equal(calls.length, 1);
+  const { url, opts } = calls[0];
+  assert.equal(url, 'https://api.monobank.ua/personal/client-info');
+  assert.equal(opts.method, 'GET');
+  assert.equal(opts.redirect, 'error');
+  assert.equal(opts.cache, 'no-store');
+  assert.equal(opts.credentials, 'omit');
+  assert.deepEqual(opts.headers, { 'X-Token': TOKEN, Accept: 'application/json' });
+  assert.equal(opts.body, undefined);
+  assert.ok(opts.signal instanceof AbortSignal);
+
+  assert.equal(await resolveMonobankFopAccountId({ statementToken: TOKEN, fopIban: FOP_IBAN },
+    fromRows({ accounts: [fopRow()] })), ACCOUNT);
+});
+
+test('rejects invalid IBANs locally without a bank request', async () => {
+  let attempts = 0;
+  for (const fopIban of [undefined, '', FOP_IBAN.slice(0, -1), `${FOP_IBAN.slice(0, -1)}7`,
+    `UA00${FOP_IBAN.slice(4)}`, FOP_IBAN.replace('UA', 'GB'), `prefix:${FOP_IBAN}`, 980]) {
+    await assert.rejects(resolveMonobankFopAccountId({ statementToken: TOKEN, fopIban }, {
+      fetchImpl: async () => { attempts++; return statement({ accounts: [fopRow()] }); }
+    }), hasAccountCode('not_configured'));
+  }
+  await assert.rejects(resolveMonobankFopAccountId({ statementToken: 'invalid', fopIban: FOP_IBAN }, {
+    fetchImpl: async () => { attempts++; return statement({ accounts: [fopRow()] }); }
+  }), hasAccountCode('not_configured'));
+  assert.equal(attempts, 0);
+});
+
+test('does not guess by account count, default ID, currency coercion, or alternate account kind', async () => {
+  const input = { statementToken: TOKEN, fopIban: FOP_IBAN };
+  for (const payload of [
+    { accounts: [] }, { accounts: [fopRow({ iban: OTHER_IBAN })] },
+    { accounts: [], jars: [fopRow()] }, { accounts: [fopRow({ type: 'black' })] },
+    { accounts: [fopRow({ currencyCode: 840 })] }, { accounts: [fopRow({ currencyCode: '980' })] }
+  ]) {
+    await assert.rejects(resolveMonobankFopAccountId(input, fromRows(payload)), hasAccountCode('not_found'));
+  }
+  for (const id of ['0', '', undefined]) {
+    await assert.rejects(resolveMonobankFopAccountId(input, fromRows({ accounts: [fopRow({ id })] })),
+      hasAccountCode('unavailable'));
+  }
+});
+
+test('rejects ambiguous client-info records and sanitizes rate limits and payload errors', async () => {
+  const input = { statementToken: TOKEN, fopIban: FOP_IBAN };
+  for (const payload of [
+    { accounts: [fopRow()], managedClients: [{ accounts: [fopRow({ id: 'another' })] }] },
+    { accounts: [fopRow(), fopRow()] },
+    { accounts: [fopRow(), fopRow({ iban: OTHER_IBAN })] }
+  ]) {
+    await assert.rejects(resolveMonobankFopAccountId(input, fromRows(payload)), hasAccountCode('ambiguous'));
+  }
+  let attempts = 0;
+  await assert.rejects(resolveMonobankFopAccountId(input, {
+    fetchImpl: async () => { attempts++; return new Response(TOKEN, { status: 429 }); }
+  }), hasAccountCode('rate_limited'));
+  assert.equal(attempts, 1);
+  for (const reply of [
+    () => { throw new Error(`${TOKEN} ${FOP_IBAN}`); },
+    () => new Response(TOKEN, { status: 302 }),
+    () => new Response(`{"accounts":[],"accounts":${JSON.stringify([fopRow()])}}`,
+      { headers: { 'Content-Type': 'application/json' } }),
+    () => new Response('{}', { headers: { 'Content-Type': 'application/json', 'Content-Length': '1048577' } }),
+    () => new Response(' '.repeat(1048577), { headers: { 'Content-Type': 'application/json' } }),
+    () => statement({ jars: [fopRow()] }),
+    () => statement({ accounts: {}, managedClients: [{ accounts: [fopRow()] }] }),
+    () => statement({ accounts: [fopRow()], managedClients: [{}] }),
+    () => statement({ accounts: Array.from({ length: 501 }, () => fopRow()) })
+  ]) {
+    await assert.rejects(resolveMonobankFopAccountId(input, { fetchImpl: async () => reply() }),
+      hasAccountCode('unavailable'));
+  }
+});
+
+test('reads only a fixed HTTPS GET for the explicitly configured account and returns minimal evidence', async () => {
+  const calls = [];
+  const evidence = await verifyMonobankIbanPrepayment(fixture(), {
+    fetchImpl: async (url, opts) => {
+      calls.push({ url, opts });
+      return statement([row({ id: 'not-matched' }), row()]);
+    }
+  });
+  assert.equal(calls.length, 1);
+  const { url, opts } = calls[0];
+  assert.equal(url, `https://api.monobank.ua/personal/statement/${encodeURIComponent(ACCOUNT)}/${unix(CREATED)}/${unix(NOW)}`);
+  assert.equal(opts.method, 'GET');
+  assert.equal(opts.redirect, 'error');
+  assert.equal(opts.cache, 'no-store');
+  assert.equal(opts.credentials, 'omit');
+  assert.equal(opts.headers['X-Token'], TOKEN);
+  assert.equal(opts.headers.Accept, 'application/json');
+  assert.ok(opts.signal instanceof AbortSignal);
+  assert.equal(opts.body, undefined);
+  assert.deepEqual(evidence, {
+    orderId: 'TEST-MIVA-ORDER', accountId: ACCOUNT, transactionId: TRANSACTION, amountKopecks: 20000,
+    currency: 'UAH', direction: 'credit', status: 'completed', source: 'monobank_iban', confirmed: true,
+    receivedAt: POSTED, verifiedAt: NOW, reviewedBy: 'test:operator'
+  });
+  assert.ok(Object.isFrozen(evidence));
+});
+
+test('matches an exact unique bank receipt reference and returns the canonical transaction ID', async () => {
+  const input = fixture();
+  input.reference = RECEIPT_REFERENCE;
+  input.operatorAttestation.reference = RECEIPT_REFERENCE;
+  const evidence = await verifyMonobankIbanPrepayment(input, fromRows([row()]));
+  assert.equal(evidence.transactionId, TRANSACTION);
+
+  await assert.rejects(verifyMonobankIbanPrepayment(input, fromRows([row(), row({ id: RECEIPT_REFERENCE })])),
+    hasCode('ambiguous'));
+  await assert.rejects(verifyMonobankIbanPrepayment(input, fromRows([row(), row({ receiptId: null })])),
+    hasCode('ambiguous'));
+  await assert.rejects(verifyMonobankIbanPrepayment(input, fromRows([row({ receiptId: RECEIPT_REFERENCE.toLowerCase() })])),
+    hasCode('not_found'));
+});
+
+test('never requests a statement without a new eligible order and trusted IBAN attestation', async () => {
+  const input = fixture();
+  let calls = 0;
+  const options = { fetchImpl: async () => { calls++; return statement([row()]); } };
+  for (const patch of [{ statementToken: undefined }, { statementAccountId: '0' }, { statementAccountId: undefined }]) {
+    await assert.rejects(verifyMonobankIbanPrepayment({ ...input, ...patch }, options), hasCode('not_configured'));
+  }
+  for (const patch of [
+    { status: 'cancelled' }, { prepaymentAmount: '200.004' }, { codAmount: 1590 },
+    { createdAt: '2026-10-25T10:00:00.000Z' }, { createdAt: NOW }, { receiptNumber: 'exists' }
+  ]) {
+    await assert.rejects(verifyMonobankIbanPrepayment({
+      ...input, order: { ...input.order, ...patch }
+    }, options), hasCode('order_ineligible'));
+  }
+  for (const patch of [
+    { confirmed: false }, { source: 'card' }, { reference: 'different' }, { amountKopecks: 19999 },
+    { orderId: 'OTHER' }, { accountId: 'OTHER' }, { confirmedBy: '' }, { confirmedAt: '2026-12-01T10:07:00.000Z' }
+  ]) {
+    await assert.rejects(verifyMonobankIbanPrepayment({
+      ...input, operatorAttestation: { ...input.operatorAttestation, ...patch }
+    }, options), hasCode('review_required'));
+  }
+  assert.equal(calls, 0);
+});
+
+test('rejects pending, debit, wrong currency, wrong amount, early and late credits', async () => {
+  const input = fixture();
+  for (const hold of [true, undefined, 'false']) {
+    await assert.rejects(verifyMonobankIbanPrepayment(input, fromRows([row({ hold })])), hasCode('not_posted'));
+  }
+  for (const patch of [
+    { amount: -20000, operationAmount: -20000 }, { amount: 19999 }, { operationAmount: 19999 },
+    { currencyCode: 840 }, { currencyCode: '980' }, { time: unix(CREATED) - 1 }, { time: unix(NOW) + 1 },
+    { time: unix(POSTED) + 0.1 }
+  ]) {
+    await assert.rejects(verifyMonobankIbanPrepayment(input, fromRows([row(patch)])), hasCode('mismatch'));
+  }
+  await assert.rejects(verifyMonobankIbanPrepayment({
+    ...input, order: { ...input.order, prepaymentTransactionId: 'already-linked' }
+  }, fromRows([row()])), hasCode('mismatch'));
+});
+
+test('caps reads and sanitizes rate limits, redirects, malformed bodies and upstream errors', async () => {
+  let attempts = 0;
+  await assert.rejects(verifyMonobankIbanPrepayment(fixture(), {
+    fetchImpl: async () => { attempts++; return new Response(TOKEN, { status: 429 }); }
+  }), hasCode('rate_limited'));
+  assert.equal(attempts, 1);
+  await assert.rejects(verifyMonobankIbanPrepayment(fixture(), {
+    fetchImpl: async () => { throw new Error(TOKEN); }
+  }), hasCode('unavailable'));
+  for (const reply of [
+    () => new Response(TOKEN, { status: 302 }),
+    () => new Response(TOKEN),
+    () => new Response('["invalid"', { headers: { 'Content-Type': 'application/json' } }),
+    () => new Response('[]', { headers: { 'Content-Type': 'application/json', 'Content-Length': '1048577' } }),
+    () => new Response(' '.repeat(1048577), { headers: { 'Content-Type': 'application/json' } }),
+    () => statement({ list: [row()] }),
+    () => statement([{}])
+  ]) {
+    await assert.rejects(verifyMonobankIbanPrepayment(fixture(), { fetchImpl: async () => reply() }),
+      hasCode('unavailable'));
+  }
+  const full = Array.from({ length: 499 }, (_, index) => row({ id: `not-target-${index}` }));
+  await assert.rejects(verifyMonobankIbanPrepayment(fixture(), fromRows([row(), ...full])), hasCode('incomplete'));
+});
