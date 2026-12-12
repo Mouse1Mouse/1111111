@@ -18,6 +18,7 @@ const SITE_BLOBS_TOKEN = 'synthetic-blob-token';
 
 test('operator links a specific bank credit to one card; subsequent reads recover the link without contacting the bank', async () => {
   const settings = { TELEGRAM_OPERATOR_CHAT_IDS: '42,99', TELEGRAM_CHAT_IDS: undefined,
+    MIVA_MONOBANK_OPERATOR_CHAT_ID: undefined,
     TELEGRAM_BOT_TOKEN: 'synthetic-bot-token',
     TELEGRAM_WEBHOOK_SECRET: 'synthetic-webhook-secret', MIVA_MONOBANK_PREPAYMENT: 'enabled',
     MONOBANK_STATEMENT_TOKEN: BANK_TOKEN, MONOBANK_STATEMENT_ACCOUNT_ID: undefined,
@@ -61,6 +62,7 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     const headers = new Headers(options.headers);
     const method = options.method?.toUpperCase() ?? 'GET';
     if (url.hostname === 'api.netlify.com') {
+      calls.push({ kind: 'storage_route' });
       const prefix = `/api/v1/blobs/${SITE_ID}/site:miva-instagram-orders/`;
       assert.ok(decodeURIComponent(url.pathname).startsWith(prefix));
       assert.equal(headers.get('authorization'), `Bearer ${SITE_BLOBS_TOKEN}`);
@@ -121,7 +123,11 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     process.env.MIVA_MONOBANK_PREPAYMENT = 'check';
     delete process.env.TELEGRAM_OPERATOR_CHAT_IDS;
     process.env.TELEGRAM_CHAT_IDS = '42,99';
-    assert.match((await say(`/mono_status ${ORDER_A}`)).text, /лише в приватному/u);
+    assert.match((await say(`/mono_status ${ORDER_A}`)).text, /Ваш Telegram ID: <code>42<\/code>/u);
+    assert.doesNotMatch((await say(`/mono_status ${ORDER_A}`, { id: 99, type: 'group' },
+      { id: 99, is_bot: false })).text, /Ваш Telegram ID/u);
+    assert.doesNotMatch((await say(`/mono_status ${ORDER_A}`, privateChat, { id: 99, is_bot: false })).text,
+      /Ваш Telegram ID/u);
     process.env.TELEGRAM_CHAT_IDS = '42,-99';
     assert.match((await say(`/mono_status ${ORDER_A}`)).text, /лише в приватному/u);
     process.env.TELEGRAM_CHAT_IDS = '42,42';
@@ -130,6 +136,24 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     delete process.env.TELEGRAM_OPERATOR_CHAT_IDS;
     assert.equal(accountCalls(), 0);
     assert.match((await say(`/mono ${ORDER_A} ${BANK_REF}`)).text, /ще не підключено/u);
+
+    for (const invalid of ['', '42,99', ' 42', '+42', '-42', '042']) {
+      process.env.MIVA_MONOBANK_OPERATOR_CHAT_ID = invalid;
+      assert.match((await say(`/mono_status ${ORDER_A}`)).text, /Ваш Telegram ID: <code>42<\/code>/u);
+    }
+    process.env.TELEGRAM_CHAT_IDS = '42,99';
+    process.env.MIVA_MONOBANK_OPERATOR_CHAT_ID = '77';
+    const sentBeforeUnauthorised = messages.length;
+    await say(`/mono_status ${ORDER_A}`, { id: 77, type: 'private' }, { id: 77, is_bot: false });
+    assert.equal(messages.length, sentBeforeUnauthorised, 'a singular setting must not widen the webhook allowlist');
+    process.env.MIVA_MONOBANK_OPERATOR_CHAT_ID = '99';
+    assert.match((await say(`/mono_status ${ORDER_A}`)).text, /Ваш Telegram ID: <code>42<\/code>/u);
+    assert.equal(accountCalls(), 0);
+    assert.equal(bankCalls(), 0);
+    assert.ok(calls.every(({ kind, key }) => kind === 'put' && key.startsWith('updates/')),
+      'permission failures do not reach strong storage or bank');
+
+    process.env.MIVA_MONOBANK_OPERATOR_CHAT_ID = '42';
     const absent = await say('/mono_status MISSING-CARD');
     assert.match(absent.text, /Сховище: картку не знайдено/u);
     assert.match(absent.text, /Рахунок ФОП не перевіряли/u);
@@ -144,6 +168,12 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     calls.length = 0;
     process.env.MIVA_MONOBANK_PREPAYMENT = 'enabled';
     process.env.TELEGRAM_OPERATOR_CHAT_IDS = '42,99';
+
+    const wrongPrivatelyAllowed = await say(`/mono_status ${ORDER_A}`, { id: 99, type: 'private' },
+      { id: 99, is_bot: false });
+    assert.match(wrongPrivatelyAllowed.text, /лише в приватному/u);
+    assert.doesNotMatch(wrongPrivatelyAllowed.text, /Ваш Telegram ID/u);
+    assert.equal(accountCalls(), 0);
 
     const card = await say(`/order ${ORDER_A}`);
     assert.ok(card.reply_markup.inline_keyboard.flat().some(({ callback_data }) => callback_data === `mono_verify:${ORDER_A}`));

@@ -137,10 +137,25 @@ async function saveOrder(order) {
   return order;
 }
 
-function isPrivateBankOperator(update) {
+function allowedTelegramChats() {
+  return parseChatIds(process.env.TELEGRAM_OPERATOR_CHAT_IDS || process.env.TELEGRAM_CHAT_IDS);
+}
+
+function eligiblePrivateBankChatId(update) {
   const senderId = String(update?.from?.id ?? '');
   if (update?.chat?.type !== 'private' || update.from?.is_bot !== false ||
-      !/^[1-9]\d{0,19}$/u.test(senderId) || senderId !== String(update.chat.id)) return false;
+      !/^[1-9]\d{0,19}$/u.test(senderId) || senderId !== String(update.chat.id) ||
+      !allowedTelegramChats().includes(senderId)) return null;
+  return senderId;
+}
+
+function isPrivateBankOperator(update) {
+  const senderId = eligiblePrivateBankChatId(update);
+  if (!senderId) return false;
+  const dedicatedOperator = process.env.MIVA_MONOBANK_OPERATOR_CHAT_ID;
+  // An explicit value only narrows Monobank permission; it never broadens the
+  // webhook allowlist and an invalid value cannot fall through to older rules.
+  if (dedicatedOperator !== undefined) return dedicatedOperator === senderId;
   const explicitOperators = process.env.TELEGRAM_OPERATOR_CHAT_IDS;
   if (explicitOperators !== undefined) return parseChatIds(explicitOperators).includes(senderId);
   // Preserve the single-owner deployment, not legacy group or multi-chat access.
@@ -175,11 +190,15 @@ const MONO_BANK_ERRORS = new Map([
 
 async function handleMonobankStatus(bot, message, rawText, lambdaEvent) {
   const chatId = String(message.chat.id);
+  const mode = process.env.MIVA_MONOBANK_PREPAYMENT;
   if (!isPrivateBankOperator(message)) {
-    await bot.sendMessage(chatId, 'Звірка передоплати доступна лише в приватному чаті уповноваженого оператора.');
+    const privateId = mode === 'check' ? eligiblePrivateBankChatId(message) : null;
+    const accessMessage = 'Звірка передоплати доступна лише в приватному чаті уповноваженого оператора.';
+    await bot.sendMessage(chatId, privateId
+      ? `${accessMessage}\nВаш Telegram ID: <code>${privateId}</code>. Цей чат ще не має окремого доступу до Monobank. Банк і сховище не перевіряли.`
+      : accessMessage);
     return;
   }
-  const mode = process.env.MIVA_MONOBANK_PREPAYMENT;
   if (mode !== 'check' && mode !== 'enabled') {
     await bot.sendMessage(chatId, 'Перевірку налаштувань Monobank вимкнено.');
     return;
@@ -2439,7 +2458,7 @@ export const handler = async (event) => {
   }
 
   const chatId = String(update.message?.chat?.id || update.callback_query?.message?.chat?.id || '');
-  const allowedChatIds = parseChatIds(process.env.TELEGRAM_OPERATOR_CHAT_IDS || process.env.TELEGRAM_CHAT_IDS);
+  const allowedChatIds = allowedTelegramChats();
   if (!chatId || !allowedChatIds.includes(chatId)) return jsonResponse(200, { ok: true });
 
   connectOrderStore(event);
