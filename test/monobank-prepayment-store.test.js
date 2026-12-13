@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { getStore } from '@netlify/blobs';
-import { createOrder, applyVerifiedMonobankCredit } from '../netlify/lib/order-core.js';
+import { createOrder, applyVerifiedMonobankCredit, attachTtn } from '../netlify/lib/order-core.js';
 import { createMonobankPrepaymentStore } from '../netlify/lib/monobank-prepayment-store.js';
 
 const CREATED = '2026-01-02T03:04:05.000Z';
@@ -147,12 +147,26 @@ test('same account/credit cannot bind two orders concurrently; write races on on
   assert.equal((await same.store.readVerifiedMonobankPrepayment(a.id)).kind, 'bound');
 });
 
+test('binds and replays a pre-card credit for an order that already has a TTN', async () => {
+  const card = attachTtn(order(), '20450000000000', '2026-01-02T03:04:08.000Z');
+  const db = fixture([card]);
+  const receivedAt = '2025-12-30T03:04:05.000Z';
+  const bound = await db.bind(card, proof(card, { receivedAt }));
+  assert.equal(bound.kind, 'bound');
+  assert.equal(bound.order.prepaymentReceivedAt, receivedAt);
+  assert.equal(bound.order.ttn, card.ttn);
+  assert.equal(bound.order.status, 'awaiting_novapay');
+  const replay = await db.store.readVerifiedMonobankPrepayment(card.id);
+  assert.equal(replay.kind, 'bound');
+  assert.equal(replay.order.prepaymentReceivedAt, receivedAt);
+});
+
 test('rejects stale ETag, wrong cents and invalid evidence before reserving any money', async () => {
   const card = order(); const db = fixture([card]);
   assert.equal((await db.bind(card, proof(), 'stale-etag')).kind, 'order_revision_conflict');
   for (const fields of [{ amountKopecks: 19999 }, { amountKopecks: 20000.01 }, { accountId: 'x\n' },
     { source: 'acquiring' }, { confirmed: false }, { status: 'pending' }, { direction: 'debit' },
-    { receivedAt: '2026-02-31T00:00:00.000Z' }, { receivedAt: '2026-01-01T00:00:00.000Z' }]) {
+    { receivedAt: '2026-02-31T00:00:00.000Z' }, { receivedAt: '2025-12-30T03:04:04.000Z' }]) {
     assert.equal((await db.bind(card, proof(card, fields))).kind, 'invalid_binding');
   }
   assert.ok(db.calls.every(c => c.method === 'GET'));

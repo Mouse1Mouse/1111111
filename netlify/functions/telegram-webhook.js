@@ -34,6 +34,7 @@ import { createPackingLabelDocument } from '../lib/packing-label.js';
 import { exactKopecks } from '../lib/exact-kopecks.js';
 import { resolveMonobankFopAccountId, verifyMonobankIbanPrepayment } from '../lib/monobank-iban-prepayment.js';
 import { createMonobankPrepaymentStore } from '../lib/monobank-prepayment-store.js';
+import { MONOBANK_PRECARD_LOOKBACK_DAYS } from '../lib/monobank-prepayment-window.js';
 import { claimWaybillAction } from '../lib/nova-poshta-claim.js';
 import {
   checkboxReadinessCallback,
@@ -172,9 +173,10 @@ function isPrivateBankOperator(update) {
 function monobankPrompt(order) {
   return [
     `🏦 Передоплата для <b>${escapeHtml(order.id)}</b>: <b>${money(order.prepaymentAmount)}</b>.`,
-    'Звірте платника й призначення у виписці ФОП. Команда підтверджує, що це переказ за IBAN від покупця саме за це замовлення, а не переказ із NovaPay:',
+    'Звірте платника й призначення у виписці ФОП. Підтверджуйте лише переказ за IBAN саме за це замовлення, а не переказ із NovaPay. Збігу суми замало:',
     `<code>/mono ${escapeHtml(order.id)} НОМЕР_ОПЕРАЦІЇ</code>`,
-    'Можна вказати точний номер операції або квитанції з виписки. Не надсилайте токен, IBAN, скрін виписки чи дані покупця. Ця дія не створює чек.'
+    `Вкажіть точний номер операції або банківської квитанції з виписки. Переказ може бути до ${MONOBANK_PRECARD_LOOKBACK_DAYS} діб до створення картки.`,
+    'Не надсилайте токен, IBAN, скрін виписки чи дані покупця. Ця дія не створює чек.'
   ].join('\n');
 }
 

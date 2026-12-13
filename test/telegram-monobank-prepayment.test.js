@@ -31,9 +31,11 @@ test('operator links a specific bank credit to one card; subsequent reads recove
   }
   const originalFetch = globalThis.fetch;
   const now = Math.floor(Date.now() / 1000);
+  const cardCreated = now - 300;
+  const creditReceived = cardCreated - 60;
   const order = (id) => createOrder({ id, customerName: `Synthetic ${id}`, itemsSummary: 'Комплект євро',
     phone: '+380671111111', totalAmount: 1800, prepaymentAmount: 200 },
-  { now: new Date((now - 300) * 1000).toISOString() });
+  { now: new Date(cardCreated * 1000).toISOString() });
   const orderKey = (id) => `orders/${id}.json`;
   const records = new Map([ORDER_A, ORDER_B].map((id) => [orderKey(id),
     { data: JSON.stringify(order(id)), etag: `initial-${id}` }]));
@@ -104,8 +106,9 @@ test('operator links a specific bank credit to one card; subsequent reads recove
           managedClients: [{ accounts: [{ id: BANK_ACCOUNT, type: 'fop', currencyCode: 980, iban: FOP_IBAN }] }] });
       }
       assert.match(url.pathname, /^\/personal\/statement\/synthetic%2Faccount%3D\/\d+\/\d+$/u);
+      assert.equal(Number(url.pathname.split('/').at(-2)), cardCreated - 3 * 24 * 60 * 60);
       calls.push({ kind: 'bank' });
-      return Response.json([{ id: BANK_ID, receiptId: BANK_REF, time: now - 60, hold: false,
+      return Response.json([{ id: BANK_ID, receiptId: BANK_REF, time: creditReceived, hold: false,
         amount: bankAmount, operationAmount: bankAmount, currencyCode: 980, counterName: 'synthetic private bank detail' }]);
     }
     if (url.hostname === 'api.telegram.org') {
@@ -221,6 +224,7 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     await handler(evt({ callback_query: { id: 'synthetic', from: operator, data: `mono_verify:${ORDER_A}`,
       message: { chat: privateChat, message_id: 7 } } }));
     assert.match(messages.at(-1).text, /Звірте платника й призначення/u);
+    assert.match(messages.at(-1).text, /до 3 діб до створення картки/u);
     assert.equal(bankCalls(), 0);
 
     assert.match((await say(`/mono ${ORDER_A} ${BANK_REF}`, { id: 99, type: 'group' })).text, /лише в приватному/u);
@@ -275,6 +279,7 @@ test('operator links a specific bank credit to one card; subsequent reads recove
       applyVerifiedCredit: applyVerifiedMonobankCredit
     }).readVerifiedMonobankPrepayment(ORDER_A, shipped);
     assert.equal(binding.kind, 'bound');
+    assert.equal(binding.order.prepaymentReceivedAt, new Date(creditReceived * 1000).toISOString());
     const payload = JSON.stringify(messages);
     for (const secret of [BANK_ID, BANK_REF, BANK_TOKEN, SITE_BLOBS_TOKEN, 'synthetic private bank detail',
       BANK_ACCOUNT, FOP_IBAN, FOP_IBAN_FINGERPRINT]) {

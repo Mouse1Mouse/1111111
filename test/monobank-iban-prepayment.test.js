@@ -14,6 +14,7 @@ const RECEIPT_REFERENCE = 'MOCK-BANK-RECEIPT-123';
 const ACCOUNT = 'mock+account/id=';
 const TOKEN = 'mock-statement-token-not-real';
 const unix = (iso) => Date.parse(iso) / 1000;
+const DAY = 24 * 60 * 60;
 
 function fixture() {
   const order = createOrder({
@@ -178,7 +179,7 @@ test('reads only a fixed HTTPS GET for the explicitly configured account and ret
   });
   assert.equal(calls.length, 1);
   const { url, opts } = calls[0];
-  assert.equal(url, `https://api.monobank.ua/personal/statement/${encodeURIComponent(ACCOUNT)}/${unix(CREATED)}/${unix(NOW)}`);
+  assert.equal(url, `https://api.monobank.ua/personal/statement/${encodeURIComponent(ACCOUNT)}/${unix(CREATED) - 3 * DAY}/${unix(NOW)}`);
   assert.equal(opts.method, 'GET');
   assert.equal(opts.redirect, 'error');
   assert.equal(opts.cache, 'no-store');
@@ -208,6 +209,34 @@ test('matches an exact unique bank receipt reference and returns the canonical t
     hasCode('ambiguous'));
   await assert.rejects(verifyMonobankIbanPrepayment(input, fromRows([row({ receiptId: RECEIPT_REFERENCE.toLowerCase() })])),
     hasCode('not_found'));
+});
+
+test('matches a precise credit before card creation, including the 72-hour boundary, never by amount alone', async () => {
+  const input = fixture();
+  const otherCredit = row({ id: 'different-bank-credit', receiptId: 'OTHER-RECEIPT', time: unix(CREATED) - 60 });
+  for (const time of [unix(CREATED) - 1, unix(CREATED) - 3 * DAY]) {
+    const evidence = await verifyMonobankIbanPrepayment(input, fromRows([otherCredit, row({ time })]));
+    assert.equal(evidence.receivedAt, new Date(time * 1000).toISOString());
+    assert.equal(evidence.transactionId, TRANSACTION);
+  }
+  await assert.rejects(verifyMonobankIbanPrepayment(input, fromRows([otherCredit])), hasCode('not_found'));
+});
+
+test('rounds the 72-hour bound inward to bank seconds and caps a lookup for an older card at 30 days', async () => {
+  for (const [createdAt, from] of [
+    ['2026-12-01T10:00:00.500Z', unix(CREATED) - 3 * DAY + 1],
+    ['2026-11-02T10:06:00.000Z', unix(NOW) - 30 * DAY]
+  ]) {
+    const input = fixture();
+    input.order.createdAt = createdAt;
+    const fetchImpl = async (url) => {
+      assert.equal(url, `https://api.monobank.ua/personal/statement/${encodeURIComponent(ACCOUNT)}/${from}/${unix(NOW)}`);
+      return statement([row({ time: from })]);
+    };
+    const evidence = await verifyMonobankIbanPrepayment(input, { fetchImpl });
+    assert.equal(evidence.receivedAt, new Date(from * 1000).toISOString());
+    await assert.rejects(verifyMonobankIbanPrepayment(input, fromRows([row({ time: from - 1 })])), hasCode('mismatch'));
+  }
 });
 
 test('never requests a statement without a new eligible order and trusted IBAN attestation', async () => {
@@ -243,7 +272,7 @@ test('rejects pending, debit, wrong currency, wrong amount, early and late credi
   }
   for (const patch of [
     { amount: -20000, operationAmount: -20000 }, { amount: 19999 }, { operationAmount: 19999 },
-    { currencyCode: 840 }, { currencyCode: '980' }, { time: unix(CREATED) - 1 }, { time: unix(NOW) + 1 },
+    { currencyCode: 840 }, { currencyCode: '980' }, { time: unix(CREATED) - 3 * DAY - 1 }, { time: unix(NOW) + 1 },
     { time: unix(POSTED) + 0.1 }
   ]) {
     await assert.rejects(verifyMonobankIbanPrepayment(input, fromRows([row(patch)])), hasCode('mismatch'));

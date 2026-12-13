@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { exactKopecks } from './exact-kopecks.js';
+import { monobankPrepaymentWindow } from './monobank-prepayment-window.js';
 import { ORDER_STATUSES } from './order-core.js';
 import { parseUniqueJson } from './parse-unique-json.js';
 
 const CLIENT_INFO_URL = 'https://api.monobank.ua/personal/client-info';
 const STATEMENT_URL = 'https://api.monobank.ua/personal/statement/';
-const MAX_ORDER_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_STATEMENT_ROWS = 500;
 const MAX_MONOBANK_BYTES = 1024 * 1024;
 const MAX_CLIENT_INFO_ACCOUNTS = 500;
@@ -199,6 +199,7 @@ export async function verifyMonobankIbanPrepayment(input = {}, { fetchImpl = glo
 
   const nowMs = parseTime(now);
   const createdMs = parseTime(order?.createdAt);
+  const window = monobankPrepaymentWindow(createdMs, nowMs);
   const amountKopecks = exactKopecks(order?.prepaymentAmount);
   const totalKopecks = exactKopecks(order?.totalAmount);
   const codKopecks = exactKopecks(order?.codAmount);
@@ -208,14 +209,10 @@ export async function verifyMonobankIbanPrepayment(input = {}, { fetchImpl = glo
       order.novaPayReceivedAt || order.novaPaySettledAt || order.novaPayTransactionId ||
       !Number.isSafeInteger(amountKopecks) || amountKopecks <= 0 ||
       !Number.isSafeInteger(codKopecks) || codKopecks <= 0 ||
-      !Number.isSafeInteger(totalKopecks) || totalKopecks - amountKopecks !== codKopecks ||
-      !Number.isFinite(nowMs) || !Number.isFinite(createdMs) || createdMs <= 0 ||
-      nowMs - createdMs <= 0 || nowMs - createdMs > MAX_ORDER_AGE_MS) {
+      !Number.isSafeInteger(totalKopecks) || totalKopecks - amountKopecks !== codKopecks || !window) {
     fail('order_ineligible');
   }
-  const from = Math.floor(createdMs / 1000);
-  const to = Math.floor(nowMs / 1000);
-  if (from >= to) fail('order_ineligible');
+  const { from, to } = window;
 
   const attestedMs = parseTime(operatorAttestation?.confirmedAt);
   if (!record(operatorAttestation) || operatorAttestation.orderId !== order.id ||
@@ -262,7 +259,7 @@ export async function verifyMonobankIbanPrepayment(input = {}, { fetchImpl = glo
   if (!match) fail('not_found');
   if (rows.some((row) => row !== match && row.id === match.id)) fail('ambiguous');
   if (match.hold !== false) fail('not_posted');
-  if (!Number.isSafeInteger(match.time) || match.time < Math.ceil(createdMs / 1000) ||
+  if (!Number.isSafeInteger(match.time) || match.time < from ||
       match.time > to || match.time * 1000 > attestedMs || match.currencyCode !== 980 ||
       match.amount !== amountKopecks || match.operationAmount !== amountKopecks ||
       (existingTransactionId && existingTransactionId !== match.id)) {

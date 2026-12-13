@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { exactKopecks } from './exact-kopecks.js';
+import { monobankPrepaymentWindow } from './monobank-prepayment-window.js';
 
 const ORDER_PREFIX = 'MIVA-IG';
 export const NOVAPAY_COMMISSION_RATE = 0.005;
@@ -301,6 +302,7 @@ export function applyVerifiedMonobankCredit(order, evidence) {
   const received = canonicalPaymentTime(evidence?.receivedAt);
   const verified = canonicalPaymentTime(evidence?.verifiedAt);
   const created = canonicalPaymentTime(order?.createdAt);
+  const window = monobankPrepaymentWindow(created, verified);
   const previous = order?.monobankPrepaymentEvidence;
   if (!canBindMonobankPrepayment(order) || evidence?.orderId !== order.id ||
       typeof evidence.transactionId !== 'string' || !MONOBANK_ID.test(evidence.transactionId) ||
@@ -311,8 +313,8 @@ export function applyVerifiedMonobankCredit(order, evidence) {
       evidence.currency !== 'UAH' || evidence.source !== 'monobank_iban' ||
       evidence.amountKopecks !== exactKopecks(order.prepaymentAmount) ||
       typeof evidence.reviewedBy !== 'string' || !/^\d{1,20}$/u.test(evidence.reviewedBy) ||
-      !Number.isSafeInteger(created) || !Number.isSafeInteger(received) || !Number.isSafeInteger(verified) ||
-      received < Math.floor(created / 1000) * 1000 || received > verified) {
+      !window || !Number.isSafeInteger(received) || received % 1000 !== 0 ||
+      received < window.from * 1000 || received > window.to * 1000) {
     throw new Error('monobank_card_evidence_mismatch');
   }
   const { orderId, accountId, transactionId, amountKopecks, currency, direction, status, source, confirmed,
