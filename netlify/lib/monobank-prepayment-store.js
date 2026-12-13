@@ -9,6 +9,9 @@ const NAMESPACE = 'prepayments/monobank/v1';
 const ORDER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 const ID = /^[A-Za-z0-9_+/-][A-Za-z0-9_.:/+=-]{0,119}$/;
 const REVIEWER = /^[0-9]{1,20}$/;
+const CANDIDATE_ACTOR = /^[1-9][0-9]{0,19}$/;
+const CANDIDATE_NONCE = /^[A-Za-z0-9_-]{22}$/;
+export const MONOBANK_CANDIDATE_TTL_MS = 5 * 60 * 1000;
 const ETAG = /^(?:"[A-Za-z0-9._:+/=-]{1,160}"|[A-Za-z0-9._:+/=-]{1,160})$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -28,6 +31,7 @@ const digest = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex
 const orderKey = (id) => `orders/${id}.json`;
 const sideKey = (id) => `${NAMESPACE}/orders/${id}.json`;
 const creditKey = (hash) => `${NAMESPACE}/credits/${hash}.json`;
+const candidateKey = (id, actor) => `${NAMESPACE}/candidates/${id}-${actor}.json`;
 
 function timestamp(v) {
   if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(v)) return null;
@@ -47,6 +51,26 @@ function checkedEvidence(e, orderId) {
       confirmed !== true || received === null || verified === null || verified < received) throw invalid();
   return Object.freeze({ orderId, accountId, transactionId, amountKopecks, currency, direction, status,
     source, confirmed, receivedAt, verifiedAt, reviewedBy });
+}
+
+function canonicalTimestamp(value) {
+  const parsed = timestamp(value);
+  return parsed !== null && parsed > 0 && new Date(parsed).toISOString() === value ? parsed : null;
+}
+
+function checkedCandidate(input) {
+  if (!plain(input)) return null;
+  const { orderId, reviewedBy, nonce, pilotStartedAt, createdAt, expectedEtag, accountId,
+    transactionId, amountKopecks, receivedAt } = input;
+  const opened = canonicalTimestamp(pilotStartedAt);
+  const created = canonicalTimestamp(createdAt);
+  const received = canonicalTimestamp(receivedAt);
+  if (!key(orderId, ORDER) || !key(reviewedBy, CANDIDATE_ACTOR) || !key(nonce, CANDIDATE_NONCE) ||
+      !key(expectedEtag, ETAG) || !key(accountId, ID) || accountId === '0' || !key(transactionId, ID) ||
+      !Number.isSafeInteger(amountKopecks) || amountKopecks <= 0 || opened === null || created === null ||
+      received === null || created < opened || received > created || received % 1000 !== 0) return null;
+  return Object.freeze({ orderId, reviewedBy, nonce, pilotStartedAt, createdAt, expectedEtag, accountId,
+    transactionId, amountKopecks, receivedAt });
 }
 
 function financialIdentity(order, id, amountKopecks) {
@@ -238,8 +262,9 @@ function matchingClaim(actual, expected) {
 /** Internal storage only. `applyVerifiedCredit` is the trusted pure order
  * transition and the caller independently verifies the bank credit. This code
  * calls only Netlify Blobs, never Monobank, Checkbox, or any message provider.
- * It introduces no release, auto-retry, or expiry. Delete/restore of journal
- * keys outside this module, multi-store writers and bypasses remain unsafe.
+ * It introduces no release, auto-retry, or expiry of payment claims. Only
+ * uncommitted candidate previews expire. Delete/restore of journal keys
+ * outside this module, multi-store writers and bypasses remain unsafe.
  */
 export function createMonobankPrepaymentStore({ fetchImpl = globalThis.fetch, storeFactory = getStore,
   applyVerifiedCredit, timeoutMs = 4000, uncachedEdgeURL, lambdaEvent } = {}) {
@@ -274,6 +299,46 @@ export function createMonobankPrepaymentStore({ fetchImpl = globalThis.fetch, st
         if (!found) return simple('order_not_found');
         if (!isOrder(found, id)) throw invalid();
         return Object.freeze({ kind: 'found', order: found.data, etag: found.etag });
+      } catch { return simple('store_unverified'); }
+    },
+    async saveMonobankCandidate(input) {
+      try {
+        const candidate = checkedCandidate(input);
+        if (!candidate) return simple('candidate_unavailable');
+        const { orderId, reviewedBy, createdAt } = candidate;
+        const path = candidateKey(orderId, reviewedBy);
+        const io = scope();
+        const current = await io.get(path);
+        if (current) {
+          const previous = checkedCandidate(current.data);
+          // A delayed lookup cannot displace a newer preview, and a malformed
+          // slot is never silently overwritten or used for confirmation.
+          if (!previous || !matchingClaim(current.data, previous) || previous.orderId !== orderId ||
+              previous.reviewedBy !== reviewedBy || canonicalTimestamp(previous.createdAt) >= canonicalTimestamp(createdAt)) {
+            return simple('candidate_unavailable');
+          }
+        }
+        const written = await io.put(path, candidate, current ? { onlyIfMatch: current.etag } : { onlyIfNew: true });
+        return simple(written ? 'saved' : 'candidate_unavailable');
+      } catch { return simple('store_unverified'); }
+    },
+    async readMonobankCandidate(input) {
+      try {
+        if (!plain(input)) return simple('candidate_unavailable');
+        const { orderId, reviewedBy, nonce, pilotStartedAt, now } = input;
+        const opened = canonicalTimestamp(pilotStartedAt);
+        const currentTime = canonicalTimestamp(now);
+        if (!key(orderId, ORDER) || !key(reviewedBy, CANDIDATE_ACTOR) || !key(nonce, CANDIDATE_NONCE) ||
+            opened === null || currentTime === null || currentTime < opened) return simple('candidate_unavailable');
+        const found = await scope().get(candidateKey(orderId, reviewedBy));
+        const candidate = checkedCandidate(found?.data);
+        if (!candidate || !matchingClaim(found.data, candidate) || candidate.orderId !== orderId ||
+            candidate.reviewedBy !== reviewedBy || candidate.nonce !== nonce || candidate.pilotStartedAt !== pilotStartedAt) {
+          return simple('candidate_unavailable');
+        }
+        const age = currentTime - canonicalTimestamp(candidate.createdAt);
+        return age >= 0 && age < MONOBANK_CANDIDATE_TTL_MS
+          ? Object.freeze({ kind: 'candidate', candidate }) : simple('candidate_unavailable');
       } catch { return simple('store_unverified'); }
     },
     async bindVerifiedMonobankPrepayment(input) {

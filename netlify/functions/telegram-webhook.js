@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   ORDER_STATUSES,
   applyVerifiedMonobankCredit,
@@ -32,8 +32,10 @@ import {
 } from '../lib/order-extractor.js';
 import { createPackingLabelDocument } from '../lib/packing-label.js';
 import { exactKopecks } from '../lib/exact-kopecks.js';
-import { resolveMonobankFopAccountId, verifyMonobankIbanPrepayment } from '../lib/monobank-iban-prepayment.js';
-import { createMonobankPrepaymentStore } from '../lib/monobank-prepayment-store.js';
+import {
+  findMonobankIbanPrepaymentCandidate, resolveMonobankFopAccountId, verifyMonobankIbanPrepayment
+} from '../lib/monobank-iban-prepayment.js';
+import { createMonobankPrepaymentStore, MONOBANK_CANDIDATE_TTL_MS } from '../lib/monobank-prepayment-store.js';
 import { MONOBANK_PRECARD_LOOKBACK_DAYS } from '../lib/monobank-prepayment-window.js';
 import { claimWaybillAction } from '../lib/nova-poshta-claim.js';
 import {
@@ -109,6 +111,7 @@ const MONO_ORDER_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/u;
 const MONO_REFERENCE = /^[A-Za-z0-9+/_-][A-Za-z0-9+/_=:.\-]{0,119}$/u;
 const monobankPrepaymentEnabled = () => process.env.MIVA_MONOBANK_PREPAYMENT === 'enabled';
 const MONO_PILOT_DURATION_MS = 60 * 60 * 1000;
+const MONO_CANDIDATE_NONCE = /^[A-Za-z0-9_-]{22}$/u;
 
 function monobankPilotCard(id) {
   if (process.env.MIVA_MONOBANK_PREPAYMENT !== 'check' || typeof id !== 'string' || !MONO_ORDER_ID.test(id)) return null;
@@ -122,6 +125,10 @@ function monobankPilotActive(id) {
   const opened = monobankPilotCard(id);
   const now = Date.now();
   return opened !== null && opened <= now && now - opened < MONO_PILOT_DURATION_MS;
+}
+
+function activeMonobankPilotStart(id) {
+  return monobankPilotActive(id) ? new Date(monobankPilotCard(id)).toISOString() : null;
 }
 
 const monobankStatementConfigured = () => Boolean(process.env.MONOBANK_STATEMENT_TOKEN &&
@@ -198,6 +205,14 @@ function monobankPrompt(order) {
   ].join('\n');
 }
 
+const MONO_CANDIDATE_ERRORS = new Map([
+  ['monobank_statement_not_found', 'За цю дату не знайдено зарахування, де збігаються сума й ім’я платника.'],
+  ['monobank_statement_ambiguous', 'Знайдено кілька можливих переказів. Для звірки потрібен точний номер операції.'],
+  ['monobank_statement_payer_invalid', 'У картці немає імені покупця, придатного для точної звірки.'],
+  ['monobank_statement_date_invalid', 'Вкажіть дату переказу у форматі РРРР-ММ-ДД.'],
+  ['monobank_statement_date_outside_window', 'Дата переказу поза дозволеним періодом звірки.']
+]);
+
 const MONO_BANK_ERRORS = new Map([
   ['monobank_account_not_configured', 'Не задано коректний IBAN гривневого рахунку ФОП.'],
   ['monobank_account_rate_limited', 'Monobank обмежив запити до рахунку. Зачекайте хвилину й перевірте ще раз.'],
@@ -213,6 +228,117 @@ const MONO_BANK_ERRORS = new Map([
   ['monobank_statement_ambiguous', 'За цим номером не вдалося однозначно визначити операцію у виписці.'],
   ['monobank_statement_incomplete', 'Виписка неповна; підтвердити операцію не вдалося.']
 ]);
+
+async function handleMonobankCandidate(bot, message, rawText, lambdaEvent) {
+  const chatId = String(message.chat.id);
+  if (!isPrivateBankOperator(message)) {
+    await bot.sendMessage(chatId, 'Тест доступний лише в приватному чаті уповноваженого оператора.');
+    return;
+  }
+  const [, id, paymentDate] = rawText.match(/^\/mono_find(?:@\w+)?[ \t]+([^\s]+)[ \t]+(\d{4}-\d{2}-\d{2})$/iu) ?? [];
+  const testDay = paymentDate ? new Date(`${paymentDate}T00:00:00.000Z`) : null;
+  if (!paymentDate || !Number.isFinite(testDay.getTime()) || !testDay.toISOString().startsWith(`${paymentDate}T`)) {
+    await bot.sendMessage(chatId, 'Використайте /mono_find НОМЕР_КАРТКИ РРРР-ММ-ДД (дата переказу за Києвом).');
+    return;
+  }
+  const pilotStartedAt = activeMonobankPilotStart(id);
+  if (!pilotStartedAt || !monobankStatementConfigured()) {
+    await bot.sendMessage(chatId, 'Пошук переказу для цієї картки зараз не ввімкнено.');
+    return;
+  }
+  try {
+    const bindings = monobankBindings(lambdaEvent);
+    const snapshot = await bindings.readOrder(id);
+    if (snapshot.kind !== 'found' || snapshot.order.id !== id || !canBindMonobankPrepayment(snapshot.order)) {
+      await bot.sendMessage(chatId, 'Картку не вдалося перевірити для звірки. Виписку не запитували.');
+      return;
+    }
+    const prior = await bindings.readVerifiedMonobankPrepayment(id, snapshot.order);
+    if (prior.kind !== 'not_bound') {
+      await bot.sendMessage(chatId, prior.kind === 'bound'
+        ? 'У цієї картки вже є звірений платіж. Виписку не запитували.'
+        : 'Стан прив’язки не підтверджено. Виписку не запитували.');
+      return;
+    }
+    const stillActive = () => activeMonobankPilotStart(id) === pilotStartedAt;
+    if (!stillActive()) {
+      await bot.sendMessage(chatId, 'Час тестової звірки минув. Виписку не запитували.');
+      return;
+    }
+    const { MONOBANK_STATEMENT_TOKEN: statementToken, MONOBANK_STATEMENT_FOP_IBAN: fopIban,
+      MONOBANK_STATEMENT_ACCOUNT_ID: configuredAccount } = process.env;
+    const accountId = fopIban
+      ? await resolveMonobankFopAccountId({ statementToken, fopIban }) : configuredAccount;
+    if (configuredAccount && configuredAccount !== accountId) {
+      await bot.sendMessage(chatId, 'Налаштування рахунку ФОП не збігаються. Виписку не запитували.');
+      return;
+    }
+    if (!stillActive()) {
+      await bot.sendMessage(chatId, 'Час тестової звірки минув. Виписку не запитували.');
+      return;
+    }
+    const createdAt = new Date().toISOString();
+    const match = await findMonobankIbanPrepaymentCandidate({ order: snapshot.order, payerName: snapshot.order.customerName,
+      paymentDate, statementAccountId: accountId, statementToken, now: createdAt });
+    if (!stillActive()) {
+      await bot.sendMessage(chatId, 'Час тестової звірки минув. Платіж не прив’язували.');
+      return;
+    }
+    const nonce = randomBytes(16).toString('base64url');
+    const saved = await bindings.saveMonobankCandidate({ ...match, orderId: id, reviewedBy: chatId, nonce, pilotStartedAt,
+      createdAt, expectedEtag: snapshot.etag, accountId });
+    if (saved.kind !== 'saved' || !stillActive()) {
+      await bot.sendMessage(chatId, 'Не вдалося підготувати підтвердження. Платіж не прив’язували.');
+      return;
+    }
+    const time = new Intl.DateTimeFormat('uk-UA', { timeZone: 'Europe/Kyiv',
+      dateStyle: 'short', timeStyle: 'medium' }).format(new Date(match.receivedAt));
+    await bot.sendMessage(chatId, [
+      `🏦 Можливий переказ для <b>${escapeHtml(id)}</b>: <b>${money(match.amountKopecks / 100)}</b>`,
+      `Зараховано: ${escapeHtml(time)} (Київ). Ім’я платника збігається з ім’ям у картці.`,
+      'Звірте у Monobank час, платника й призначення. Підтверджуйте лише переказ за IBAN саме за це замовлення. Діє до 5 хвилин. Чек не створюється.'
+    ].join('\n'), { reply_markup: { inline_keyboard: [[{
+      text: 'Підтвердити цей переказ', callback_data: `mono_pick:${nonce}`
+    }]] } });
+  } catch (error) {
+    const explanation = MONO_CANDIDATE_ERRORS.get(error?.code) || MONO_BANK_ERRORS.get(error?.code) ||
+      'Підготувати звірку не вдалося.';
+    await bot.sendMessage(chatId, `⚠️ ${explanation} Платіж не прив’язували.`);
+  }
+}
+
+async function confirmMonobankCandidate(bot, callback, nonce, lambdaEvent) {
+  const chat = callback.message?.chat;
+  const chatId = String(chat?.id ?? '');
+  const id = (process.env.MIVA_MONOBANK_PILOT ?? '').split('@', 1)[0];
+  const pilotStartedAt = activeMonobankPilotStart(id);
+  if (!pilotStartedAt || !isPrivateBankOperator({ chat, from: callback.from }) || !MONO_CANDIDATE_NONCE.test(nonce)) {
+    await bot.sendMessage(chatId, 'Підтвердження недоступне в цьому чаті або тест уже закінчився.');
+    return;
+  }
+  const bindings = monobankBindings(lambdaEvent);
+  const preview = await bindings.readMonobankCandidate({ orderId: id, reviewedBy: chatId, nonce, pilotStartedAt,
+    now: new Date().toISOString() });
+  if (preview.kind !== 'candidate' || activeMonobankPilotStart(id) !== pilotStartedAt ||
+      Date.now() - Date.parse(preview.candidate.createdAt) >= MONOBANK_CANDIDATE_TTL_MS) {
+    await bot.sendMessage(chatId, 'Це підтвердження вже неактуальне. Платіж не прив’язували.');
+    return;
+  }
+  const { accountId, transactionId, amountKopecks, receivedAt, createdAt, expectedEtag } = preview.candidate;
+  const result = await bindings.bindVerifiedMonobankPrepayment({ orderId: id, expectedEtag, evidence: {
+    orderId: id, accountId, transactionId, amountKopecks, receivedAt, verifiedAt: createdAt, reviewedBy: chatId,
+    currency: 'UAH', direction: 'credit', status: 'completed', source: 'monobank_iban', confirmed: true
+  } });
+  if (result.kind === 'bound') {
+    await bot.sendMessage(chatId,
+      `✅ Платіж звірено й прив’язано до картки <b>${escapeHtml(id)}</b>. Чеки не створювалися.`);
+  } else {
+    const explanation = result.kind === 'credit_already_claimed' || result.kind === 'order_already_claimed'
+      ? 'Платіж або картка вже мають прив’язку. Повторно нічого не прив’язували.'
+      : 'Прив’язку не підтверджено. Відкрийте актуальну картку; не повторюйте звірку, поки результат не з’ясовано.';
+    await bot.sendMessage(chatId, `⚠️ ${explanation}`);
+  }
+}
 
 async function handleMonobankStatus(bot, message, rawText, lambdaEvent) {
   const chatId = String(message.chat.id);
@@ -1460,6 +1586,10 @@ async function handleMessage(bot, message, lambdaEvent) {
     await handleMonobankStatus(bot, message, rawText, lambdaEvent);
     return;
   }
+  if (/^\/mono_find(?:@\w+)?(?:\s|$)/iu.test(rawText)) {
+    await handleMonobankCandidate(bot, message, rawText, lambdaEvent);
+    return;
+  }
   if (/^\/mono(?:@\w+)?(?:\s|$)/iu.test(rawText)) {
     await handleMonobankPrepayment(bot, message, rawText, lambdaEvent);
     return;
@@ -1520,6 +1650,11 @@ async function handleCallback(bot, callback, lambdaEvent) {
     await bot.answerCallbackQuery(callback.id);
   } catch (error) {
     console.warn('telegram_callback_ack_failed', cleanText(error?.message, 120));
+  }
+
+  if (action === 'mono_pick') {
+    if (callbackParts.length === 2) await confirmMonobankCandidate(bot, callback, id, lambdaEvent);
+    return;
   }
 
   if (action === 'discard') {

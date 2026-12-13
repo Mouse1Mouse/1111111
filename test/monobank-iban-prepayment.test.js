@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
-  MonobankIbanPrepaymentError, resolveMonobankFopAccountId, verifyMonobankIbanPrepayment
+  MonobankIbanPrepaymentError, findMonobankIbanPrepaymentCandidate, resolveMonobankFopAccountId,
+  verifyMonobankIbanPrepayment
 } from '../netlify/lib/monobank-iban-prepayment.js';
 import { createOrder } from '../netlify/lib/order-core.js';
 
@@ -305,4 +306,104 @@ test('caps reads and sanitizes rate limits, redirects, malformed bodies and upst
   }
   const full = Array.from({ length: 499 }, (_, index) => row({ id: `not-target-${index}` }));
   await assert.rejects(verifyMonobankIbanPrepayment(fixture(), fromRows([row(), ...full])), hasCode('incomplete'));
+});
+
+const CANDIDATE_DATE = '2026-11-30';
+const CANDIDATE_POSTED = '2026-11-30T18:20:00.000Z';
+const candidateFixture = () => ({ ...fixture(), paymentDate: CANDIDATE_DATE, payerName: '  ТЕСТОВИЙ  Мар’ян Олегович ' });
+const candidateRow = (patch = {}) => row({ time: unix(CANDIDATE_POSTED),
+  counterName: "Тестовий\u00a0Мар'ян Олегович", ...patch });
+
+test('proposes only a matching payer, exact posted UAH amount and Kyiv date without returning personal data', async () => {
+  const calls = [];
+  const result = await findMonobankIbanPrepaymentCandidate(candidateFixture(), {
+    fetchImpl: async (url, opts) => {
+      calls.push({ url, opts });
+      return statement([
+        candidateRow({ id: 'wrong-payer', counterName: 'Інший Мар’ян Олегович' }),
+        candidateRow({ id: 'wrong-day', time: unix('2026-11-30T22:00:00.000Z') }),
+        candidateRow({ id: 'wrong-sum', amount: 19999 }),
+        candidateRow({ id: 'held', hold: true }),
+        candidateRow()
+      ]);
+    }
+  });
+  assert.equal(calls.length, 1);
+  const { url, opts } = calls[0];
+  const from = unix('2026-11-29T22:00:00.000Z');
+  const to = unix('2026-11-30T21:59:59.000Z');
+  assert.equal(url, `https://api.monobank.ua/personal/statement/${encodeURIComponent(ACCOUNT)}/${from}/${to}`);
+  assert.equal(opts.method, 'GET');
+  assert.equal(opts.redirect, 'error');
+  assert.deepEqual(result, { transactionId: TRANSACTION, receivedAt: CANDIDATE_POSTED, amountKopecks: 20000 });
+  assert.ok(Object.isFrozen(result));
+});
+
+test('Kyiv date search respects daylight-saving days and precard/now bounds', async () => {
+  const scenarios = [
+    { date: '2026-03-29', created: '2026-03-30T09:00:00.000Z', now: '2026-03-30T12:00:00.000Z',
+      from: '2026-03-28T22:00:00.000Z', to: '2026-03-29T20:59:59.000Z' },
+    { date: '2026-10-25', created: '2026-10-26T09:00:00.000Z', now: '2026-10-26T12:00:00.000Z',
+      from: '2026-10-24T21:00:00.000Z', to: '2026-10-25T21:59:59.000Z' },
+    { date: '2026-11-28', created: '2026-12-01T10:00:00.500Z', now: NOW,
+      from: '2026-11-28T10:00:01.000Z', to: '2026-11-28T21:59:59.000Z' },
+    { date: '2026-12-01', created: CREATED, now: NOW,
+      from: '2026-11-30T22:00:00.000Z', to: NOW }
+  ];
+  for (const { date, created, now, from, to } of scenarios) {
+    const input = candidateFixture();
+    input.order.createdAt = created;
+    const match = await findMonobankIbanPrepaymentCandidate({ ...input, paymentDate: date, now }, {
+      fetchImpl: async (url) => {
+        assert.ok(url.endsWith(`/${unix(from)}/${unix(to)}`), url);
+        return statement([candidateRow({ time: unix(from) })]);
+      }
+    });
+    assert.equal(match.receivedAt, from);
+  }
+});
+
+test('cannot search for an invalid payer/date or for an ineligible order or date outside the window', async () => {
+  const input = candidateFixture();
+  let attempts = 0;
+  const fake = { fetchImpl: async () => { attempts++; return statement([candidateRow()]); } };
+  for (const payerName of [undefined, '', 'Тестовий', 'Тестовий\nМар’ян', 'Тестовий 123', 'Тестовий М.']) {
+    await assert.rejects(findMonobankIbanPrepaymentCandidate({ ...input, payerName }, fake), hasCode('payer_invalid'));
+  }
+  for (const paymentDate of [undefined, '', '2026-11-31', '30.11.2026', '2026-11-30T00:00:00Z']) {
+    await assert.rejects(findMonobankIbanPrepaymentCandidate({ ...input, paymentDate }, fake), hasCode('date_invalid'));
+  }
+  for (const paymentDate of ['2026-11-27', '2026-12-02']) {
+    await assert.rejects(findMonobankIbanPrepaymentCandidate({ ...input, paymentDate }, fake),
+      hasCode('date_outside_window'));
+  }
+  await assert.rejects(findMonobankIbanPrepaymentCandidate({ ...input, order: { ...input.order, receiptNumber: 'exists' } },
+    fake), hasCode('order_ineligible'));
+  await assert.rejects(findMonobankIbanPrepaymentCandidate({ ...input, order: { ...input.order, source: 'store' } },
+    fake), hasCode('order_ineligible'));
+  await assert.rejects(findMonobankIbanPrepaymentCandidate({ ...input, statementAccountId: '0' }, fake),
+    hasCode('not_configured'));
+  assert.equal(attempts, 0);
+});
+
+test('fails closed on absent, competing, malformed, incomplete or expired candidate evidence', async () => {
+  const find = (rows, extra) => findMonobankIbanPrepaymentCandidate({ ...candidateFixture(), ...extra }, fromRows(rows));
+  for (const patch of [
+    { amount: -20000, operationAmount: -20000 }, { operationAmount: 19999 }, { currencyCode: 840 },
+    { hold: true }, { counterName: undefined }, { counterName: 'Тестовий' }, { counterName: 'Тестовий Мар’ян' },
+    { time: unix('2026-11-29T21:59:59.000Z') }, { time: unix('2026-11-30T22:00:00.000Z') }
+  ]) await assert.rejects(find([candidateRow(patch)]), hasCode('not_found'));
+  await assert.rejects(find([candidateRow()], { order: { ...fixture().order, prepaymentTransactionId: 'claimed-other' } }),
+    hasCode('not_found'));
+  for (const competitor of [
+    candidateRow(),
+    candidateRow({ id: 'other-credit' }),
+    candidateRow({ id: 'other-credit', receiptId: TRANSACTION, amount: 50000, operationAmount: 50000 })
+  ]) await assert.rejects(find([candidateRow(), competitor]), hasCode('ambiguous'));
+  for (const invalid of [{}, candidateRow({ hold: 'false' }), candidateRow({ amount: '20000' }),
+    candidateRow({ time: 12.5 }), candidateRow({ counterName: 7 })]) {
+    await assert.rejects(find([candidateRow(), invalid]), hasCode('unavailable'));
+  }
+  const full = Array.from({ length: 499 }, (_, index) => candidateRow({ id: 'other' + index, counterName: undefined }));
+  await assert.rejects(find([candidateRow(), ...full]), hasCode('incomplete'));
 });

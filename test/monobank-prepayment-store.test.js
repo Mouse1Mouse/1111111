@@ -13,6 +13,8 @@ const proof = (card = order(), fields = {}) => ({ orderId: card.id, accountId: '
   verifiedAt: '2026-01-02T03:05:06.000Z', reviewedBy: '42', ...fields });
 const sideKey = id => `prepayments/monobank/v1/orders/${id}.json`;
 const isCredit = key => /^prepayments\/monobank\/v1\/credits\/[0-9a-f]{64}\.json$/.test(key);
+const candidateKey = (id, actor = '42') => `prepayments/monobank/v1/candidates/${id}-${actor}.json`;
+const isCandidate = key => /^prepayments\/monobank\/v1\/candidates\/[A-Za-z0-9_.-]+-[1-9][0-9]*\.json$/.test(key);
 const orderKey = id => `orders/${id}.json`;
 const SITE_ID = 'e14ede62-afcc-48cb-8b64-f29e38370cc1';
 const FIXTURE_TOKEN = 'fake.lambda.token';
@@ -78,7 +80,7 @@ function fixture(orders = [order()], { hasUncachedEdge = true, timeoutMs = 100, 
     if (method === 'GET') return rec ? new Response(rec.text, { status: 200, headers: { etag: rec.etag } }) : new Response(null, { status: 404 });
     assert.equal(method, 'PUT');
     assert.ok(!key.startsWith('orders/'), 'never write a full canonical card');
-    assert.ok(isCredit(key) || key.startsWith('prepayments/monobank/v1/orders/'));
+    assert.ok(isCredit(key) || isCandidate(key) || key.startsWith('prepayments/monobank/v1/orders/'));
     if ((call.ifNoneMatch === '*' && rec) || (call.ifMatch && call.ifMatch !== rec?.etag)) return new Response(null, { status: 412 });
     assert.ok(call.ifNoneMatch === '*' || call.ifMatch, 'a PUT must have a condition');
     return new Response(null, { status: 200, headers: { etag: set(key, call.body) } });
@@ -91,6 +93,74 @@ function fixture(orders = [order()], { hasUncachedEdge = true, timeoutMs = 100, 
     db.store.bindVerifiedMonobankPrepayment({ orderId: card.id, expectedEtag: etag, evidence });
   return db;
 }
+
+const candidateFixture = (card, db) => ({ orderId: card.id, reviewedBy: '42',
+  nonce: 'h4049ubrcjNpIlw-EWM-0w', pilotStartedAt: '2026-01-02T03:04:05.001Z',
+  createdAt: '2026-01-02T03:05:06.010Z', expectedEtag: db.rows.get(orderKey(card.id)).etag,
+  accountId: proof().accountId, transactionId: proof().transactionId,
+  amountKopecks: proof().amountKopecks, receivedAt: '2025-12-30T03:04:05.000Z' });
+const candidateQuery = (c, now, overrides = {}) => ({ orderId: c.orderId, reviewedBy: c.reviewedBy,
+  nonce: c.nonce, pilotStartedAt: c.pilotStartedAt, now, ...overrides });
+
+test('candidate preview uses one protected slot, exact card, actor, nonce and pilot, and expires at five minutes', async () => {
+  const card = order(); const db = fixture([card], { directApi: true });
+  const candidate = candidateFixture(card, db);
+  const path = candidateKey(card.id);
+  assert.deepEqual(await db.store.saveMonobankCandidate({ ...candidate, payerName: 'Synthetic payer' }), { kind: 'saved' });
+  assert.deepEqual(JSON.parse(db.rows.get(path).text), candidate, 'do not persist payer details');
+  assert.deepEqual(await db.store.readMonobankCandidate(candidateQuery(candidate, '2026-01-02T03:10:06.009Z')),
+    { kind: 'candidate', candidate });
+  for (const [when, override] of [
+    ['2026-01-02T03:10:06.010Z', {}],
+    ['2026-01-02T03:05:06.009Z', {}],
+    ['2026-01-02T03:05:07.000Z', { nonce: 'WRONGwrEIGf3iUWY5n3LAw' }],
+    ['2026-01-02T03:05:07.000Z', { reviewedBy: '43' }],
+    ['2026-01-02T03:05:07.000Z', { orderId: 'OTHER-CARD' }],
+    ['2026-01-02T03:05:07.000Z', { pilotStartedAt: '2026-01-02T03:04:05.002Z' }]
+  ]) assert.deepEqual(await db.store.readMonobankCandidate(candidateQuery(candidate, when, override)),
+    { kind: 'candidate_unavailable' });
+  assert.deepEqual(db.calls.filter(c => c.method === 'PUT').map(c => [c.key, c.ifNoneMatch]), [[path, '*']]);
+  assert.deepEqual(db.calls.map(({ method, key }) => ({ method, key })), db.handshakes);
+  assert.equal(await db.store.readVerifiedMonobankPrepayment(card.id).then(result => result.kind), 'not_bound');
+});
+
+test('candidate replacement uses CAS, invalidates the old nonce, and rejects a delayed lookup', async () => {
+  const card = order(); const db = fixture([card]);
+  const first = candidateFixture(card, db);
+  assert.equal((await db.store.saveMonobankCandidate(first)).kind, 'saved');
+  const originalEtag = db.rows.get(candidateKey(card.id)).etag;
+  const next = { ...first, nonce: 'Lu4yGCQkL_7fqRTofUiSsg', createdAt: '2026-01-02T03:05:07.010Z' };
+  assert.equal((await db.store.saveMonobankCandidate(next)).kind, 'saved');
+  assert.equal((await db.store.readMonobankCandidate(candidateQuery(first, next.createdAt))).kind, 'candidate_unavailable');
+  assert.deepEqual(await db.store.readMonobankCandidate(candidateQuery(next, next.createdAt)),
+    { kind: 'candidate', candidate: next });
+  assert.equal((await db.store.saveMonobankCandidate(first)).kind, 'candidate_unavailable');
+  const writes = db.calls.filter(c => c.method === 'PUT');
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].ifMatch, originalEtag);
+});
+
+test('malformed, future, mismatched and uncertain candidate records never produce a preview', async () => {
+  const card = order(); const db = fixture([card]);
+  const candidate = candidateFixture(card, db);
+  const now = '2026-01-02T03:06:06.010Z';
+  for (const override of [{ accountId: '0' }, { receivedAt: '2026-01-02T03:05:06.020Z' },
+    { receivedAt: '2025-12-30T03:04:05.010Z' }, { receivedAt: '2025-12-30T03:04:05Z' },
+    { amountKopecks: 0 }, { nonce: 'short' }, { reviewedBy: '042' }, { expectedEtag: '*invalid' },
+    { createdAt: '2026-01-02T03:04:05.000Z' }, { orderId: '../other' }]) {
+    assert.equal((await db.store.saveMonobankCandidate({ ...candidate, ...override })).kind, 'candidate_unavailable');
+  }
+  assert.equal(db.calls.length, 0);
+  db.set(candidateKey(card.id), { ...candidate, untrustedField: 'unexpected' });
+  assert.equal((await db.store.readMonobankCandidate(candidateQuery(candidate, now))).kind, 'candidate_unavailable');
+  assert.equal((await db.store.saveMonobankCandidate({ ...candidate, createdAt: now })).kind, 'candidate_unavailable');
+
+  const failed = fixture([card]);
+  failed.intercept = call => call.method === 'PUT' ? new Response(null, { status: 403 }) : undefined;
+  assert.equal((await failed.store.saveMonobankCandidate(candidateFixture(card, failed))).kind, 'store_unverified');
+  assert.equal(failed.calls.filter(c => c.method === 'PUT').length, 1);
+  assert.equal([...failed.rows.keys()].filter(isCandidate).length, 0);
+});
 
 test('binds exact cents after three conditional, strongly read-back writes; replays only the local overlay', async () => {
   const card = order(); const db = fixture([card]);

@@ -10,6 +10,10 @@ const MAX_STATEMENT_ROWS = 500;
 const MAX_MONOBANK_BYTES = 1024 * 1024;
 const MAX_CLIENT_INFO_ACCOUNTS = 500;
 const REQUEST_TIMEOUT_MS = 8_000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const KYIV_DATE = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Europe/Kyiv', year: 'numeric', month: '2-digit', day: '2-digit'
+});
 const OPAQUE_ID = /^[A-Za-z0-9_+/-][A-Za-z0-9_.:/+=-]{0,119}$/u;
 const ORDER_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/u;
 const ACTOR_ID = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,119}$/u;
@@ -170,6 +174,131 @@ export async function resolveMonobankFopAccountId(input = {}, { fetchImpl = glob
   return target.id;
 }
 
+function validateStatementConfig(statementToken, statementAccountId, fetchImpl) {
+  if (!matches(statementToken, TOKEN) || !matches(statementAccountId, OPAQUE_ID) ||
+      statementAccountId === '0' || typeof fetchImpl !== 'function') fail('not_configured');
+}
+
+function statementOrderBounds(order, nowMs) {
+  const createdMs = parseTime(order?.createdAt);
+  const window = monobankPrepaymentWindow(createdMs, nowMs);
+  const amountKopecks = exactKopecks(order?.prepaymentAmount);
+  const totalKopecks = exactKopecks(order?.totalAmount);
+  const codKopecks = exactKopecks(order?.codAmount);
+  if (!record(order) || !matches(order.id, ORDER_ID) || order.prepaymentSource !== 'monobank_iban' ||
+      !ELIGIBLE_ORDER_STATUSES.has(order.status) || order.cancelledAt || order.closedAt ||
+      order.receiptNumber || order.receiptCreatedAt || order.checkboxDelivery || order.fiscalReceipt ||
+      order.novaPayReceivedAt || order.novaPaySettledAt || order.novaPayTransactionId ||
+      !Number.isSafeInteger(amountKopecks) || amountKopecks <= 0 ||
+      !Number.isSafeInteger(codKopecks) || codKopecks <= 0 ||
+      !Number.isSafeInteger(totalKopecks) || totalKopecks - amountKopecks !== codKopecks || !window) {
+    fail('order_ineligible');
+  }
+  return { ...window, createdMs, amountKopecks };
+}
+
+async function readStatementRows({ statementAccountId, statementToken, from, to }, fetchImpl) {
+  const url = `${STATEMENT_URL}${encodeURIComponent(statementAccountId)}/${from}/${to}`;
+  let response;
+  try {
+    response = await fetchImpl(url, monobankGetOptions(statementToken));
+  } catch {
+    fail('unavailable');
+  }
+  if (response?.status !== 200 || response.redirected) {
+    abandon(response?.body);
+    fail(response?.status === 429 ? 'rate_limited' : 'unavailable');
+  }
+  let rows;
+  try { rows = await readMonobankJson(response); } catch { fail('unavailable'); }
+  if (!Array.isArray(rows) || rows.length > MAX_STATEMENT_ROWS) fail('unavailable');
+  // A full page may be truncated; do not conclude the reference is unique.
+  if (rows.length === MAX_STATEMENT_ROWS) fail('incomplete');
+  return rows;
+}
+
+function hasStatementRowIdentity(row) {
+  return record(row) && matches(row.id, OPAQUE_ID) &&
+    (row.receiptId === undefined || row.receiptId === null || row.receiptId === '' || matches(row.receiptId, OPAQUE_ID));
+}
+
+function matchesStatementCredit(row, { from, to, amountKopecks, existingTransactionId }) {
+  return Number.isSafeInteger(row.time) && row.time >= from && row.time <= to && row.currencyCode === 980 &&
+    row.amount === amountKopecks && row.operationAmount === amountKopecks &&
+    (!existingTransactionId || existingTransactionId === row.id);
+}
+
+function normalizedFullPayerName(name) {
+  if (typeof name !== 'string' || name.length < 3 || name.length > 200) return null;
+  const normalized = name.normalize('NFC').replace(/[\u2019\u02bc]/gu, "'")
+    .replace(/[ \t\u00a0\u202f]+/gu, ' ').replace(/^ | $/gu, '');
+  const words = normalized.split(' ');
+  const fullNameWord = /^\p{L}[\p{L}\p{M}]*(?:['-]\p{L}[\p{L}\p{M}]*)*$/u;
+  return words.length >= 2 && words.length <= 8 && words.every((word) => fullNameWord.test(word))
+    ? normalized.toLocaleLowerCase('uk-UA') : null;
+}
+
+function restrictToKyivDate({ from, to }, paymentDate) {
+  if (!matches(paymentDate, /^\d{4}-\d{2}-\d{2}$/u)) fail('date_invalid');
+  const dayMs = parseTime(`${paymentDate}T00:00:00.000Z`);
+  if (!Number.isFinite(dayMs) || dayMs <= 0 || paymentDate.slice(0, 4) === '9999') fail('date_invalid');
+  const dayAt = (seconds) => KYIV_DATE.format(seconds * 1000);
+  if (paymentDate < dayAt(from) || paymentDate > dayAt(to)) fail('date_outside_window');
+  const nextDate = new Date(dayMs + DAY_MS).toISOString().slice(0, 10);
+  // Find the first bank second on each Kyiv date. This handles both 23-
+  // and 25-hour days without assuming a fixed Ukraine/UTC offset.
+  const lowerBound = (day) => {
+    let low = from;
+    let high = to + 1;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (dayAt(middle) < day) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+  const start = lowerBound(paymentDate);
+  const end = lowerBound(nextDate) - 1;
+  if (start >= end) fail('date_outside_window');
+  return { from: start, to: end };
+}
+
+/**
+ * Suggest one posted credit only; never return a trusted attestation or
+ * write/claim anything. The authenticated operator still checks payment
+ * purpose/order ownership before confirming. The caller must enforce the
+ * single-order pilot, and never allow inbound customer text as payerName.
+ */
+export async function findMonobankIbanPrepaymentCandidate(input = {}, { fetchImpl = globalThis.fetch } = {}) {
+  if (!record(input)) fail('order_ineligible');
+  const { order, payerName, paymentDate, statementToken, statementAccountId,
+    now = new Date().toISOString() } = input;
+  validateStatementConfig(statementToken, statementAccountId, fetchImpl);
+  if (order?.source !== 'instagram') fail('order_ineligible');
+  const payer = normalizedFullPayerName(payerName);
+  if (!payer) fail('payer_invalid');
+  const bounds = statementOrderBounds(order, parseTime(now));
+  const { amountKopecks } = bounds;
+  const { from, to } = restrictToKyivDate(bounds, paymentDate);
+  const credit = { from, to, amountKopecks, existingTransactionId: order.prepaymentTransactionId };
+  const rows = await readStatementRows({ statementAccountId, statementToken, from, to }, fetchImpl);
+  let match;
+  for (const row of rows) {
+    if (!hasStatementRowIdentity(row) || !Number.isSafeInteger(row.time) || row.time <= 0 ||
+        typeof row.hold !== 'boolean' || !Number.isSafeInteger(row.amount) ||
+        !Number.isSafeInteger(row.operationAmount) || !Number.isSafeInteger(row.currencyCode) ||
+        (row.counterName != null && typeof row.counterName !== 'string')) fail('unavailable');
+    if (row.hold === false && matchesStatementCredit(row, credit) && normalizedFullPayerName(row.counterName) === payer) {
+      if (match) fail('ambiguous');
+      match = row;
+    }
+  }
+  if (!match) fail('not_found');
+  // An ID appearing elsewhere as an ID or receipt reference would be ambiguous on confirmation.
+  if (rows.some((row) => row !== match && (row.id === match.id || row.receiptId === match.id))) fail('ambiguous');
+  return Object.freeze({ transactionId: match.id, receivedAt: new Date(match.time * 1000).toISOString(), amountKopecks });
+}
+
 /**
  * Read one configured Monobank Personal API account statement to corroborate
  * a posted UAH credit. StatementItem has no authoritative payment-channel or
@@ -191,28 +320,11 @@ export async function verifyMonobankIbanPrepayment(input = {}, { fetchImpl = glo
   if (!record(input)) fail('order_ineligible');
   const { order, reference, statementToken, statementAccountId, operatorAttestation,
     now = new Date().toISOString() } = input;
-  if (!matches(statementToken, TOKEN) || !matches(statementAccountId, OPAQUE_ID) ||
-      statementAccountId === '0' || typeof fetchImpl !== 'function') {
-    fail('not_configured');
-  }
+  validateStatementConfig(statementToken, statementAccountId, fetchImpl);
   if (!matches(reference, OPAQUE_ID)) fail('reference_invalid');
 
   const nowMs = parseTime(now);
-  const createdMs = parseTime(order?.createdAt);
-  const window = monobankPrepaymentWindow(createdMs, nowMs);
-  const amountKopecks = exactKopecks(order?.prepaymentAmount);
-  const totalKopecks = exactKopecks(order?.totalAmount);
-  const codKopecks = exactKopecks(order?.codAmount);
-  if (!record(order) || !matches(order.id, ORDER_ID) || order.prepaymentSource !== 'monobank_iban' ||
-      !ELIGIBLE_ORDER_STATUSES.has(order.status) || order.cancelledAt || order.closedAt ||
-      order.receiptNumber || order.receiptCreatedAt || order.checkboxDelivery || order.fiscalReceipt ||
-      order.novaPayReceivedAt || order.novaPaySettledAt || order.novaPayTransactionId ||
-      !Number.isSafeInteger(amountKopecks) || amountKopecks <= 0 ||
-      !Number.isSafeInteger(codKopecks) || codKopecks <= 0 ||
-      !Number.isSafeInteger(totalKopecks) || totalKopecks - amountKopecks !== codKopecks || !window) {
-    fail('order_ineligible');
-  }
-  const { from, to } = window;
+  const { from, to, createdMs, amountKopecks } = statementOrderBounds(order, nowMs);
 
   const attestedMs = parseTime(operatorAttestation?.confirmedAt);
   if (!record(operatorAttestation) || operatorAttestation.orderId !== order.id ||
@@ -227,30 +339,10 @@ export async function verifyMonobankIbanPrepayment(input = {}, { fetchImpl = glo
   const orderId = order.id;
   const existingTransactionId = order.prepaymentTransactionId;
   const reviewedBy = operatorAttestation.confirmedBy;
-  const url = `${STATEMENT_URL}${encodeURIComponent(statementAccountId)}/${from}/${to}`;
-  let response;
-  try {
-    response = await fetchImpl(url, monobankGetOptions(statementToken));
-  } catch {
-    fail('unavailable');
-  }
-  if (response?.status !== 200 || response.redirected) {
-    abandon(response?.body);
-    fail(response?.status === 429 ? 'rate_limited' : 'unavailable');
-  }
-
-  let rows;
-  try { rows = await readMonobankJson(response); } catch { fail('unavailable'); }
-  if (!Array.isArray(rows) || rows.length > MAX_STATEMENT_ROWS) fail('unavailable');
-  // A full page may be truncated; do not conclude the reference is unique.
-  if (rows.length === MAX_STATEMENT_ROWS) fail('incomplete');
+  const rows = await readStatementRows({ statementAccountId, statementToken, from, to }, fetchImpl);
   let match;
   for (const row of rows) {
-    if (!record(row) || !matches(row.id, OPAQUE_ID) ||
-        (row.receiptId !== undefined && row.receiptId !== null && row.receiptId !== '' &&
-          !matches(row.receiptId, OPAQUE_ID))) {
-      fail('unavailable');
-    }
+    if (!hasStatementRowIdentity(row)) fail('unavailable');
     if (row.id === reference || row.receiptId === reference) {
       if (match) fail('ambiguous');
       match = row;
@@ -259,10 +351,8 @@ export async function verifyMonobankIbanPrepayment(input = {}, { fetchImpl = glo
   if (!match) fail('not_found');
   if (rows.some((row) => row !== match && row.id === match.id)) fail('ambiguous');
   if (match.hold !== false) fail('not_posted');
-  if (!Number.isSafeInteger(match.time) || match.time < from ||
-      match.time > to || match.time * 1000 > attestedMs || match.currencyCode !== 980 ||
-      match.amount !== amountKopecks || match.operationAmount !== amountKopecks ||
-      (existingTransactionId && existingTransactionId !== match.id)) {
+  if (!matchesStatementCredit(match, { from, to, amountKopecks, existingTransactionId }) ||
+      match.time * 1000 > attestedMs) {
     fail('mismatch');
   }
 

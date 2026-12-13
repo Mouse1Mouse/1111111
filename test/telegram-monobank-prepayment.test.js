@@ -16,7 +16,10 @@ const BANK_ID = '+synthetic/transaction=';
 const SITE_ID = 'f70335b2-44e1-4f20-8dbd-a5efbaacdfd9';
 const SITE_BLOBS_TOKEN = 'synthetic-blob-token';
 
-test('operator links a specific bank credit to one card; subsequent reads recover the link without contacting the bank', async () => {
+const kyivDate = seconds => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Kyiv',
+  year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(seconds * 1000));
+
+async function withFakeMonobank(run) {
   const settings = { TELEGRAM_OPERATOR_CHAT_IDS: '42,99', TELEGRAM_CHAT_IDS: undefined,
     MIVA_MONOBANK_OPERATOR_CHAT_ID: undefined, MIVA_MONOBANK_OPERATOR_CHAT_IDS: undefined,
     TELEGRAM_BOT_TOKEN: 'synthetic-bot-token',
@@ -44,8 +47,7 @@ test('operator links a specific bank credit to one card; subsequent reads recove
   const calls = [];
   let version = 0;
   let updateId = 100;
-  let bankAmount = 20000;
-  let onStatement = () => {};
+  const mock = { bankAmount: 20000, onStatement: () => {}, expectCandidateDay: null, statementRows: null };
   const privateChat = { id: 42, type: 'private' };
   const operator = { id: 42, is_bot: false };
   const evt = (payload) => ({ httpMethod: 'POST', headers: {
@@ -60,6 +62,11 @@ test('operator links a specific bank credit to one card; subsequent reads recove
   const bankCalls = () => calls.filter(({ kind }) => kind === 'bank').length;
   const accountCalls = () => calls.filter(({ kind }) => kind === 'account').length;
   const orderWrites = () => calls.filter(({ kind, key }) => kind === 'put' && key.startsWith('orders/')).length;
+  const click = async (data, chat = privateChat, from = operator) => {
+    assert.equal((await handler(evt({ callback_query: { id: 'synthetic', from, data,
+      message: { chat, message_id: 7 } } }))).statusCode, 200);
+    return messages.at(-1);
+  };
 
   globalThis.fetch = async (input, options = {}) => {
     const url = new URL(String(input));
@@ -108,11 +115,18 @@ test('operator links a specific bank credit to one card; subsequent reads recove
           managedClients: [{ accounts: [{ id: BANK_ACCOUNT, type: 'fop', currencyCode: 980, iban: FOP_IBAN }] }] });
       }
       assert.match(url.pathname, /^\/personal\/statement\/synthetic%2Faccount%3D\/\d+\/\d+$/u);
-      assert.equal(Number(url.pathname.split('/').at(-2)), cardCreated - 3 * 24 * 60 * 60);
+      const [from, to] = url.pathname.split('/').slice(-2).map(Number);
+      if (mock.expectCandidateDay) {
+        assert.equal(kyivDate(from), mock.expectCandidateDay);
+        assert.equal(kyivDate(to), mock.expectCandidateDay);
+        assert.ok(to - from < 25 * 60 * 60, 'candidate search must stay in the requested Kyiv calendar day');
+      } else {
+        assert.equal(from, cardCreated - 3 * 24 * 60 * 60);
+      }
       calls.push({ kind: 'bank' });
-      onStatement();
-      return Response.json([{ id: BANK_ID, receiptId: BANK_REF, time: creditReceived, hold: false,
-        amount: bankAmount, operationAmount: bankAmount, currencyCode: 980, counterName: 'synthetic private bank detail' }]);
+      mock.onStatement();
+      return Response.json(mock.statementRows ?? [{ id: BANK_ID, receiptId: BANK_REF, time: creditReceived, hold: false,
+        amount: mock.bankAmount, operationAmount: mock.bankAmount, currencyCode: 980, counterName: 'synthetic private bank detail' }]);
     }
     if (url.hostname === 'api.telegram.org') {
       const operation = url.pathname.split('/').at(-1);
@@ -124,6 +138,19 @@ test('operator links a specific bank credit to one card; subsequent reads recove
   };
 
   try {
+    await run({ calls, messages, mock, records, creditReceived, order, orderKey, say, evt, click,
+      bankCalls, accountCalls, orderWrites, privateChat, operator });
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [key, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+}
+
+test('operator links a specific bank credit to one card; subsequent reads recover the link without contacting the bank', () =>
+  withFakeMonobank(async ({ calls, messages, mock, records, creditReceived, orderKey, say, evt,
+    bankCalls, accountCalls, orderWrites, privateChat, operator }) => {
     // The safe pilot checks one existing card and client-info, never the
     // statement, the binding journal, or a fiscal provider.
     process.env.MIVA_MONOBANK_PREPAYMENT = 'check';
@@ -246,10 +273,10 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     assert.equal(bankCalls(), 0);
     delete process.env.MONOBANK_STATEMENT_ACCOUNT_ID;
 
-    bankAmount = 19999;
+    mock.bankAmount = 19999;
     assert.match((await say(`/mono ${ORDER_A} ${BANK_REF}`)).text, /не збігається/u);
     assert.equal([...records.keys()].filter((key) => key.startsWith('prepayments/')).length, 0);
-    bankAmount = 20000;
+    mock.bankAmount = 20000;
 
     // Keep diagnostic mode and permit only the selected real-test card for one hour.
     process.env.MIVA_MONOBANK_PREPAYMENT = 'check';
@@ -268,10 +295,10 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     assert.equal(accountCalls(), beforePilotAccounts);
     assert.equal(bankCalls(), beforePilotStatements);
 
-    onStatement = () => { process.env.MIVA_MONOBANK_PILOT = expiredPilot; };
+    mock.onStatement = () => { process.env.MIVA_MONOBANK_PILOT = expiredPilot; };
     assert.match((await say(`/mono ${ORDER_A} ${BANK_REF}`)).text, /Час тестової звірки минув\. Платіж не прив’язували/u);
     assert.equal([...records.keys()].filter((key) => key.startsWith('prepayments/')).length, 0);
-    onStatement = () => {};
+    mock.onStatement = () => {};
     calls.length = 0;
     process.env.MIVA_MONOBANK_PILOT = activePilot;
 
@@ -316,10 +343,79 @@ test('operator links a specific bank credit to one card; subsequent reads recove
       BANK_ACCOUNT, FOP_IBAN, FOP_IBAN_FINGERPRINT]) {
       assert.ok(!payload.includes(secret));
     }
-  } finally {
-    globalThis.fetch = originalFetch;
-    for (const [key, value] of Object.entries(before)) {
-      if (value === undefined) delete process.env[key]; else process.env[key] = value;
-    }
-  }
-});
+  }));
+
+test('candidate preview is private, date-limited, and requires one explicit, current confirmation', () =>
+  withFakeMonobank(async ({ messages, mock, records, creditReceived, order, orderKey, say, click,
+    bankCalls, accountCalls, orderWrites }) => {
+    process.env.MIVA_MONOBANK_PREPAYMENT = 'check';
+    const time = Date.now();
+    const pilot = `${ORDER_A}@${new Date(time - 10_000).toISOString()}`;
+    process.env.MIVA_MONOBANK_PILOT = pilot;
+    const paymentDay = kyivDate(creditReceived);
+    mock.expectCandidateDay = paymentDay;
+    const cmd = `/mono_find ${ORDER_A} ${paymentDay}`;
+    const previewKey = `prepayments/monobank/v1/candidates/${ORDER_A}-42.json`;
+    const countClaims = () => [...records.keys()].filter((key) => key.startsWith('prepayments/') && key.includes('/credits/')).length;
+    const otherActor = { id: 99, is_bot: false };
+    const otherChat = { id: 99, type: 'private' };
+    const row = { id: 'candidate-bank-id', time: creditReceived, hold: false, amount: 20000,
+      operationAmount: 20000, currencyCode: 980, counterName: order(ORDER_A).customerName };
+
+    assert.match((await say(`/mono_find ${ORDER_B} ${paymentDay}`)).text, /не ввімкнено/u);
+    assert.match((await say(cmd, { id: 99, type: 'group' }, otherActor)).text, /лише в приватному/u);
+    assert.match((await say(`/mono_find ${ORDER_A} 2026-02-31`)).text, /РРРР-ММ-ДД/u);
+    assert.equal(bankCalls(), 0);
+    assert.equal(accountCalls(), 0);
+
+    mock.statementRows = [{ ...row, counterName: 'Another Buyer' }];
+    assert.match((await say(cmd)).text, /сума й ім’я платника/u);
+    mock.statementRows = [row, { ...row, id: 'other-same-payer' }];
+    assert.match((await say(cmd)).text, /кілька можливих переказів/u);
+    assert.equal(records.has(previewKey), false);
+
+    mock.statementRows = [row];
+    const makePreview = async () => {
+      const preview = await say(cmd);
+      assert.match(preview.text, /Можливий переказ.*200\.00 грн/u);
+      assert.match(preview.text, /Ім’я платника збігається/u);
+      const button = preview.reply_markup.inline_keyboard[0][0];
+      assert.equal(button.text, 'Підтвердити цей переказ');
+      assert.match(button.callback_data, /^mono_pick:[A-Za-z0-9_-]{22}$/u);
+      return button.callback_data;
+    };
+    const first = await makePreview();
+    const beforeConfirm = bankCalls();
+    assert.equal(countClaims(), 0, 'preview does not bind');
+    assert.match((await click(first, otherChat, otherActor)).text, /неактуальне/u);
+    assert.match((await click(first, { id: 99, type: 'group' }, otherActor)).text, /недоступне/u);
+    process.env.MIVA_MONOBANK_PILOT = `${ORDER_B}@${new Date(time - 10_000).toISOString()}`;
+    assert.match((await click(first)).text, /неактуальне/u);
+    assert.equal(bankCalls(), beforeConfirm);
+    assert.equal(countClaims(), 0);
+    process.env.MIVA_MONOBANK_PILOT = pilot;
+
+    const current = records.get(orderKey(ORDER_A));
+    records.set(orderKey(ORDER_A), { ...current, etag: 'after-edits' });
+    assert.match((await click(first)).text, /Прив’язку не підтверджено/u);
+    assert.equal(countClaims(), 0);
+    const saved = records.get(previewKey);
+    const stale = JSON.parse(saved.data);
+    // Keep an older slot so the next nonce replaces it even on a fast test clock.
+    const earlier = new Date(Date.parse(stale.createdAt) - 1000).toISOString();
+    records.set(previewKey, { ...saved, data: JSON.stringify({ ...stale, createdAt: earlier }) });
+    const currentButton = await makePreview();
+    assert.notEqual(currentButton, first);
+    assert.match((await click(first)).text, /неактуальне/u);
+    assert.equal(countClaims(), 0);
+
+    const beforeBind = bankCalls();
+    assert.match((await click(currentButton)).text, /Платіж звірено й прив’язано.*Чеки не створювалися/u);
+    assert.equal(countClaims(), 1);
+    assert.match((await click(currentButton)).text, /Повторно нічого не прив’язували/u);
+    assert.equal(countClaims(), 1);
+    assert.match((await say(`/order ${ORDER_A}`)).text, /звірено з випискою/u);
+    assert.equal(bankCalls(), beforeBind, 'confirming and reopening do not read the bank again');
+    assert.equal(orderWrites(), 0);
+    assert.doesNotMatch(JSON.stringify(messages), /candidate-bank-id|Another Buyer|synthetic-bank-statement-token/u);
+  }));
