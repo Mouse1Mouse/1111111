@@ -236,6 +236,16 @@ function validMonobankDay(value) {
   return date !== null && Number.isFinite(date.getTime()) && date.toISOString().startsWith(`${value}T`);
 }
 
+const MONO_PROBE_FIELD_STATUS = new Map([
+  ['absent', 'відсутнє'],
+  ['exact', 'збігається з карткою'],
+  ['decorated', 'збігається після видалення оформлення'],
+  ['both_words', 'містить обидва слова з імені картки в іншому тексті'],
+  ['one_word', 'містить одне слово з імені картки'],
+  ['no_words', 'не містить слів з імені картки'],
+  ['unreadable', 'не вдалося порівняти']
+]);
+
 async function handleMonobankProbe(bot, message, rawText, lambdaEvent) {
   const chatId = String(message.chat.id);
   if (!isPrivateBankOperator(message)) {
@@ -274,7 +284,8 @@ async function handleMonobankProbe(bot, message, rawText, lambdaEvent) {
       return;
     }
     const report = await diagnoseMonobankIbanPrepaymentCandidate({ order: snapshot.order,
-      payerName: snapshot.order.customerName, paymentDate, paymentTime, statementAccountId: accountId, statementToken });
+      payerName: snapshot.order.customerName, paymentDate, paymentTime, statementAccountId: accountId, statementToken,
+      inspectNameFields: true });
     if (!stillActive()) {
       await bot.sendMessage(chatId, 'Час діагностики минув. Платіж не прив’язували.');
       return;
@@ -284,6 +295,10 @@ async function handleMonobankProbe(bot, message, rawText, lambdaEvent) {
       `Завершені зарахування потрібної суми за день: ${report.amountCredits}.`,
       `У вказану хвилину (Київ або Берлін): ${report.nearTimeCredits}.`,
       `З них з іменем платника в API: ${report.nearTimeWithName}; з ім’ям як у картці: ${report.nearTimeWithMatchingName}; з відповідною сумою операції: ${report.nearTimeWithMatchingOperationAmount}.`,
+      ...(report.nameFields ? [
+        `Поля API: counterName — ${MONO_PROBE_FIELD_STATUS.get(report.nameFields.counterName)}; description — ${MONO_PROBE_FIELD_STATUS.get(report.nameFields.description)}; comment — ${MONO_PROBE_FIELD_STATUS.get(report.nameFields.comment)}.`,
+        ...(report.counterpartyOrganization ? ['Ознака організації в counterName: так.'] : [])
+      ] : []),
       'Платіж не прив’язували. Чеки не створювалися.'
     ].join('\n'));
   } catch (error) {

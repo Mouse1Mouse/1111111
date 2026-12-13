@@ -288,10 +288,27 @@ const PROBE_CLOCKS = ['Europe/Kyiv', 'Europe/Berlin'].map(timeZone => new Intl.D
   timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
 }));
 
+function diagnosticNameField(value, cardName) {
+  if (value == null || (typeof value === 'string' && !value.trim())) return 'absent';
+  if (typeof value !== 'string' || value.length > 1000) return 'unreadable';
+  if (matchesCandidatePayer(value, cardName)) return 'exact';
+  const text = value.normalize('NFC').replace(/[‘’ʼ`]/gu, "'")
+    .replace(/[‐‑‒–—−]/gu, '-').replace(/\s+/gu, ' ').trim().toLocaleLowerCase('uk-UA');
+  const undecorated = text.replace(/^(?:фоп|фізична особа-підприємець)[: ]+/u, '')
+    .replace(/^[«"“](.+)[»"”]$/u, '$1')
+    .replace(/(?<=\p{L})[,;]\s+(?=\p{L})/gu, ' ');
+  if (matchesCandidatePayer(undecorated, cardName)) return 'decorated';
+  const terms = new Set(text.match(/\p{L}[\p{L}\p{M}]*(?:['-]\p{L}[\p{L}\p{M}]*)*/gu));
+  if (!terms.size) return 'unreadable';
+  const [first, second] = cardName.split(' ');
+  if (terms.has(first) && terms.has(second) && first !== second) return 'both_words';
+  return terms.has(first) || terms.has(second) ? 'one_word' : 'no_words';
+}
+
 /** Staff-only caller: diagnose the already scoped order/day, never return individual rows or attest another payment. */
 export async function diagnoseMonobankIbanPrepaymentCandidate(input = {}, { fetchImpl = globalThis.fetch } = {}) {
   if (!record(input)) fail('order_ineligible');
-  const { order, payerName, paymentDate, paymentTime, statementToken, statementAccountId,
+  const { order, payerName, paymentDate, paymentTime, statementToken, statementAccountId, inspectNameFields = false,
     now = new Date().toISOString() } = input;
   validateStatementConfig(statementToken, statementAccountId, fetchImpl);
   if (!matches(paymentTime, /^(?:[01]\d|2[0-3]):[0-5]\d$/u)) fail('time_invalid');
@@ -304,6 +321,7 @@ export async function diagnoseMonobankIbanPrepaymentCandidate(input = {}, { fetc
   const referenceMinute = `${paymentDate} ${paymentTime}`;
   const summary = { amountCredits: 0, nearTimeCredits: 0, nearTimeWithName: 0, nearTimeWithMatchingName: 0,
     nearTimeWithMatchingOperationAmount: 0 };
+  let minuteRow;
   for (const row of dayRows) {
     requireCandidateRow(row);
     if (row.time < from || row.time > to || row.hold || row.currencyCode !== 980 || row.amount !== bounds.amountKopecks) continue;
@@ -312,9 +330,19 @@ export async function diagnoseMonobankIbanPrepaymentCandidate(input = {}, { fetc
     // literal minute in Kyiv and Berlin without widening the Kyiv-day read.
     if (!PROBE_CLOCKS.some(clock => clock.format(row.time * 1000) === referenceMinute)) continue;
     summary.nearTimeCredits++;
+    minuteRow = row;
     if (row.counterName?.trim()) summary.nearTimeWithName++;
     if (matchesCandidatePayer(row.counterName, payer)) summary.nearTimeWithMatchingName++;
     if (row.operationAmount === bounds.amountKopecks) summary.nearTimeWithMatchingOperationAmount++;
+  }
+  if (inspectNameFields === true && summary.nearTimeCredits === 1 && summary.nearTimeWithMatchingOperationAmount === 1) {
+    summary.nameFields = Object.freeze({
+      counterName: diagnosticNameField(minuteRow.counterName, payer),
+      description: diagnosticNameField(minuteRow.description, payer),
+      comment: diagnosticNameField(minuteRow.comment, payer)
+    });
+    summary.counterpartyOrganization = typeof minuteRow.counterName === 'string' &&
+      /(?:^|[^\p{L}\p{N}])(?:ат|пат|приватне акціонерне товариство|акціонерне товариство|тов|товариство з обмеженою відповідальністю|прат|банк|monobank)(?=$|[^\p{L}\p{N}])/iu.test(minuteRow.counterName);
   }
   return Object.freeze(summary);
 }

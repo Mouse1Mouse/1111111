@@ -486,6 +486,36 @@ test('diagnostic does not include a Berlin-time alternative on the next Kyiv day
     nearTimeWithMatchingName: 0, nearTimeWithMatchingOperationAmount: 1 });
 });
 
+test('diagnostic classifies fields of a unique exact-minute credit without returning their text', async () => {
+  const input = { ...probeFixture(), payerName: 'Тестовий Мар’ян', inspectNameFields: true };
+  const credit = candidateRow({
+    id: 'sensitive-synthetic-transaction',
+    counterName: 'Тестовий Мар’ян Олегович',
+    description: 'Оплата за товар, Тестовий Мар’ян',
+    comment: undefined
+  });
+  const result = await diagnoseMonobankIbanPrepaymentCandidate(input, fromRows([credit]));
+  assert.deepEqual(result, {
+    amountCredits: 1, nearTimeCredits: 1, nearTimeWithName: 1,
+    nearTimeWithMatchingName: 1, nearTimeWithMatchingOperationAmount: 1,
+    nameFields: { counterName: 'exact', description: 'both_words', comment: 'absent' },
+    counterpartyOrganization: false
+  });
+  const reported = JSON.stringify(result);
+  for (const hidden of [credit.id, credit.counterName, credit.description]) assert.ok(!reported.includes(hidden));
+});
+
+test('diagnostic omits field classifications for ambiguous or different-operation-amount credits', async () => {
+  const input = { ...probeFixture(), inspectNameFields: true };
+  const wrongOperationAmount = candidateRow({ id: 'different-operation-amount', operationAmount: 19999 });
+  for (const rows of [[candidateRow(), candidateRow({ id: 'another-credit' })], [wrongOperationAmount],
+    [candidateRow(), wrongOperationAmount]]) {
+    const result = await diagnoseMonobankIbanPrepaymentCandidate(input, fromRows(rows));
+    assert.equal(result.nearTimeCredits, rows.length);
+    assert.equal(Object.hasOwn(result, 'nameFields'), false);
+  }
+});
+
 test('diagnostic rejects invalid scope or strictly invalid date and minute before requesting statements', async () => {
   const input = probeFixture();
   let attempts = 0;
