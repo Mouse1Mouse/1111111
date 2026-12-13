@@ -152,6 +152,12 @@ function eligiblePrivateBankChatId(update) {
 function isPrivateBankOperator(update) {
   const senderId = eligiblePrivateBankChatId(update);
   if (!senderId) return false;
+  const dedicatedPair = process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS;
+  // Only the two verified private operators; a bad pair never falls back.
+  if (dedicatedPair !== undefined) {
+    const pair = /^([1-9]\d{0,19}),([1-9]\d{0,19})$/u.exec(dedicatedPair);
+    return Boolean(pair && pair[1] !== pair[2] && (pair[1] === senderId || pair[2] === senderId));
+  }
   const dedicatedOperator = process.env.MIVA_MONOBANK_OPERATOR_CHAT_ID;
   // An explicit value only narrows Monobank permission; it never broadens the
   // webhook allowlist and an invalid value cannot fall through to older rules.

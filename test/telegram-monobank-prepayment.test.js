@@ -18,7 +18,7 @@ const SITE_BLOBS_TOKEN = 'synthetic-blob-token';
 
 test('operator links a specific bank credit to one card; subsequent reads recover the link without contacting the bank', async () => {
   const settings = { TELEGRAM_OPERATOR_CHAT_IDS: '42,99', TELEGRAM_CHAT_IDS: undefined,
-    MIVA_MONOBANK_OPERATOR_CHAT_ID: undefined,
+    MIVA_MONOBANK_OPERATOR_CHAT_ID: undefined, MIVA_MONOBANK_OPERATOR_CHAT_IDS: undefined,
     TELEGRAM_BOT_TOKEN: 'synthetic-bot-token',
     TELEGRAM_WEBHOOK_SECRET: 'synthetic-webhook-secret', MIVA_MONOBANK_PREPAYMENT: 'enabled',
     MONOBANK_STATEMENT_TOKEN: BANK_TOKEN, MONOBANK_STATEMENT_ACCOUNT_ID: undefined,
@@ -124,6 +124,8 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     delete process.env.TELEGRAM_OPERATOR_CHAT_IDS;
     process.env.TELEGRAM_CHAT_IDS = '42,99';
     assert.match((await say(`/mono_status ${ORDER_A}`)).text, /Ваш Telegram ID: <code>42<\/code>/u);
+    assert.match((await say('/mono_status', { id: 99, type: 'private' }, { id: 99, is_bot: false })).text,
+      /Ваш Telegram ID: <code>99<\/code>/u);
     assert.doesNotMatch((await say(`/mono_status ${ORDER_A}`, { id: 99, type: 'group' },
       { id: 99, is_bot: false })).text, /Ваш Telegram ID/u);
     assert.doesNotMatch((await say(`/mono_status ${ORDER_A}`, privateChat, { id: 99, is_bot: false })).text,
@@ -166,6 +168,45 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     assert.equal(bankCalls(), 0);
     assert.ok(calls.filter(({ kind }) => kind === 'put').every(({ key }) => key.startsWith('updates/')));
     calls.length = 0;
+
+    // Both named operators retain the normal private-chat and webhook checks.
+    process.env.TELEGRAM_CHAT_IDS = '42,99,77,-99';
+    const askAs = (id, type = 'private', sender = id, isBot = false) =>
+      say(`/mono_status ${ORDER_A}`, { id, type }, { id: sender, is_bot: isBot });
+    for (const invalid of ['', '42', '42,42', '42,99,77', '42,-99', '42,+99', '42,099', '42, 99', '42,99\n']) {
+      process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS = invalid;
+      assert.match((await askAs(42)).text, /цей чат ще не має окремого доступу/iu);
+    }
+    assert.equal(accountCalls(), 0, 'malformed pair must block even the configured singular operator');
+
+    process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS = '42,99';
+    assert.match((await askAs(77)).text, /цей чат ще не має окремого доступу/iu);
+    for (const result of [await askAs(-99, 'group', 99), await askAs(42, 'private', 99),
+      await askAs(99, 'private', 99, true)]) {
+      assert.match(result.text, /лише в приватному/u);
+      assert.doesNotMatch(result.text, /Ваш Telegram ID/u);
+    }
+    process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS = '42,88';
+    const sentBeforeOutsidePair = messages.length;
+    await askAs(88);
+    assert.equal(messages.length, sentBeforeOutsidePair, 'the pair must never widen the webhook allowlist');
+    assert.equal(accountCalls(), 0);
+
+    process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS = '42,99';
+    for (const id of [42, 99]) {
+      const { chat_id, text } = await askAs(id);
+      assert.equal(String(chat_id), String(id));
+      assert.match(text, /Сховище: актуальну картку прочитано/u);
+      assert.match(text, /Monobank підтвердив гривневий рахунок/u);
+      assert.match((await say(`/mono ${ORDER_A} ${BANK_REF}`, { id, type: 'private' },
+        { id, is_bot: false })).text, /ще не підключено/u);
+    }
+    assert.equal(accountCalls(), 2);
+    assert.equal(bankCalls(), 0, 'check mode must not read the statement for either operator');
+    assert.equal(orderWrites(), 0);
+    delete process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS;
+    calls.length = 0;
+
     process.env.MIVA_MONOBANK_PREPAYMENT = 'enabled';
     process.env.TELEGRAM_OPERATOR_CHAT_IDS = '42,99';
 
