@@ -34,6 +34,8 @@ For a single-order live pilot, retain `MIVA_MONOBANK_PREPAYMENT=check` and set `
 
 If the bank app shows a UETR instead of a statement transaction ID or receipt number, the same pilot accepts `/mono_find ORDER_ID YYYY-MM-DD` for a single Kyiv calendar date. The bot looks for a uniquely matching posted incoming UAH amount and payer name. It requires an exact normalized full name when the card has one. If the card has just two name words, both must match the bank's surname and given name exactly; a recognizable trailing patronymic from the bank may be omitted on the card. It shows the amount and bank timestamp, never a statement row or other payer details, and only the same private operator can confirm within five minutes. Confirm only after checking that the transfer paid for this order. A candidate is not a payment binding; confirmation uses the already-read evidence and the original strong card revision, does not re-read the statement, and cannot reuse a payment already attached elsewhere. No results or multiple results do not offer a confirmation button.
 
+For diagnosing a missing candidate, `/mono_probe ORDER_ID YYYY-MM-DD HH:MM` stays inside the same private, time-limited pilot and reads only the requested Kyiv day. It reports aggregate counts for the card amount and the specified app minute (considered in Kyiv and Berlin), including whether a payer name is present or matches. It does not expose or store statement items, create a preview, reserve a payment or issue a receipt.
+
 ### CheckBox shifts and Z reports
 
 The Telegram bot has a controlled shift workflow for active CheckBox cash register `4001550296`:

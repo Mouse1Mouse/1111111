@@ -277,6 +277,48 @@ function restrictToKyivDate({ from, to }, paymentDate) {
   return { from: start, to: end };
 }
 
+function requireCandidateRow(row) {
+  if (!hasStatementRowIdentity(row) || !Number.isSafeInteger(row.time) || row.time <= 0 ||
+      typeof row.hold !== 'boolean' || !Number.isSafeInteger(row.amount) ||
+      !Number.isSafeInteger(row.operationAmount) || !Number.isSafeInteger(row.currencyCode) ||
+      (row.counterName != null && typeof row.counterName !== 'string')) fail('unavailable');
+}
+
+const PROBE_CLOCKS = ['Europe/Kyiv', 'Europe/Berlin'].map(timeZone => new Intl.DateTimeFormat('sv-SE', {
+  timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+}));
+
+/** Staff-only caller: diagnose the already scoped order/day, never return individual rows or attest another payment. */
+export async function diagnoseMonobankIbanPrepaymentCandidate(input = {}, { fetchImpl = globalThis.fetch } = {}) {
+  if (!record(input)) fail('order_ineligible');
+  const { order, payerName, paymentDate, paymentTime, statementToken, statementAccountId,
+    now = new Date().toISOString() } = input;
+  validateStatementConfig(statementToken, statementAccountId, fetchImpl);
+  if (!matches(paymentTime, /^(?:[01]\d|2[0-3]):[0-5]\d$/u)) fail('time_invalid');
+  const payer = normalizedFullPayerName(payerName);
+  if (!payer) fail('payer_invalid');
+  if (order?.source !== 'instagram') fail('order_ineligible');
+  const bounds = statementOrderBounds(order, parseTime(now));
+  const { from, to } = restrictToKyivDate(bounds, paymentDate);
+  const dayRows = await readStatementRows({ statementAccountId, statementToken, from, to }, fetchImpl);
+  const referenceMinute = `${paymentDate} ${paymentTime}`;
+  const summary = { amountCredits: 0, nearTimeCredits: 0, nearTimeWithName: 0, nearTimeWithMatchingName: 0,
+    nearTimeWithMatchingOperationAmount: 0 };
+  for (const row of dayRows) {
+    requireCandidateRow(row);
+    if (row.time < from || row.time > to || row.hold || row.currencyCode !== 980 || row.amount !== bounds.amountKopecks) continue;
+    summary.amountCredits++;
+    // The operator's app might display their device time. Check just the same
+    // literal minute in Kyiv and Berlin without widening the Kyiv-day read.
+    if (!PROBE_CLOCKS.some(clock => clock.format(row.time * 1000) === referenceMinute)) continue;
+    summary.nearTimeCredits++;
+    if (row.counterName?.trim()) summary.nearTimeWithName++;
+    if (matchesCandidatePayer(row.counterName, payer)) summary.nearTimeWithMatchingName++;
+    if (row.operationAmount === bounds.amountKopecks) summary.nearTimeWithMatchingOperationAmount++;
+  }
+  return Object.freeze(summary);
+}
+
 /**
  * Suggest one posted credit only; never return a trusted attestation or
  * write/claim anything. The authenticated operator still checks payment
@@ -298,10 +340,7 @@ export async function findMonobankIbanPrepaymentCandidate(input = {}, { fetchImp
   const rows = await readStatementRows({ statementAccountId, statementToken, from, to }, fetchImpl);
   let match;
   for (const row of rows) {
-    if (!hasStatementRowIdentity(row) || !Number.isSafeInteger(row.time) || row.time <= 0 ||
-        typeof row.hold !== 'boolean' || !Number.isSafeInteger(row.amount) ||
-        !Number.isSafeInteger(row.operationAmount) || !Number.isSafeInteger(row.currencyCode) ||
-        (row.counterName != null && typeof row.counterName !== 'string')) fail('unavailable');
+    requireCandidateRow(row);
     if (row.hold === false && matchesStatementCredit(row, credit) && matchesCandidatePayer(row.counterName, payer)) {
       if (match) fail('ambiguous');
       match = row;

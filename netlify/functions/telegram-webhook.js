@@ -33,7 +33,8 @@ import {
 import { createPackingLabelDocument } from '../lib/packing-label.js';
 import { exactKopecks } from '../lib/exact-kopecks.js';
 import {
-  findMonobankIbanPrepaymentCandidate, resolveMonobankFopAccountId, verifyMonobankIbanPrepayment
+  diagnoseMonobankIbanPrepaymentCandidate, findMonobankIbanPrepaymentCandidate, resolveMonobankFopAccountId,
+  verifyMonobankIbanPrepayment
 } from '../lib/monobank-iban-prepayment.js';
 import { createMonobankPrepaymentStore, MONOBANK_CANDIDATE_TTL_MS } from '../lib/monobank-prepayment-store.js';
 import { MONOBANK_PRECARD_LOOKBACK_DAYS } from '../lib/monobank-prepayment-window.js';
@@ -210,6 +211,7 @@ const MONO_CANDIDATE_ERRORS = new Map([
   ['monobank_statement_ambiguous', 'Знайдено кілька можливих переказів. Для звірки потрібен точний номер операції.'],
   ['monobank_statement_payer_invalid', 'У картці немає імені покупця, придатного для точної звірки.'],
   ['monobank_statement_date_invalid', 'Вкажіть дату переказу у форматі РРРР-ММ-ДД.'],
+  ['monobank_statement_time_invalid', 'Вкажіть час із застосунку у форматі ГГ:ХХ.'],
   ['monobank_statement_date_outside_window', 'Дата переказу поза дозволеним періодом звірки.']
 ]);
 
@@ -229,6 +231,68 @@ const MONO_BANK_ERRORS = new Map([
   ['monobank_statement_incomplete', 'Виписка неповна; підтвердити операцію не вдалося.']
 ]);
 
+function validMonobankDay(value) {
+  const date = value ? new Date(`${value}T00:00:00.000Z`) : null;
+  return date !== null && Number.isFinite(date.getTime()) && date.toISOString().startsWith(`${value}T`);
+}
+
+async function handleMonobankProbe(bot, message, rawText, lambdaEvent) {
+  const chatId = String(message.chat.id);
+  if (!isPrivateBankOperator(message)) {
+    await bot.sendMessage(chatId, 'Тест доступний лише в приватному чаті уповноваженого оператора.');
+    return;
+  }
+  const [, id, paymentDate, paymentTime] = rawText.match(
+    /^\/mono_probe(?:@\w+)?[ \t]+([^\s]+)[ \t]+(\d{4}-\d{2}-\d{2})[ \t]+((?:[01]\d|2[0-3]):[0-5]\d)$/iu
+  ) ?? [];
+  if (!validMonobankDay(paymentDate)) {
+    await bot.sendMessage(chatId, 'Використайте /mono_probe НОМЕР_КАРТКИ РРРР-ММ-ДД ГГ:ХХ (час із Monobank).');
+    return;
+  }
+  const pilotStartedAt = activeMonobankPilotStart(id);
+  if (!pilotStartedAt || !monobankStatementConfigured()) {
+    await bot.sendMessage(chatId, 'Діагностику для цієї картки зараз не ввімкнено.');
+    return;
+  }
+  const stillActive = () => activeMonobankPilotStart(id) === pilotStartedAt;
+  try {
+    const snapshot = await monobankBindings(lambdaEvent).readOrder(id);
+    if (snapshot.kind !== 'found' || snapshot.order.id !== id || !canBindMonobankPrepayment(snapshot.order)) {
+      await bot.sendMessage(chatId, 'Картку не вдалося перевірити для звірки. Виписку не запитували.');
+      return;
+    }
+    if (!stillActive()) {
+      await bot.sendMessage(chatId, 'Час діагностики минув. Виписку не запитували.');
+      return;
+    }
+    const { MONOBANK_STATEMENT_TOKEN: statementToken, MONOBANK_STATEMENT_FOP_IBAN: fopIban,
+      MONOBANK_STATEMENT_ACCOUNT_ID: configuredAccount } = process.env;
+    const accountId = fopIban
+      ? await resolveMonobankFopAccountId({ statementToken, fopIban }) : configuredAccount;
+    if ((configuredAccount && configuredAccount !== accountId) || !stillActive()) {
+      await bot.sendMessage(chatId, 'Налаштування звірки вже неактуальні. Виписку не запитували.');
+      return;
+    }
+    const report = await diagnoseMonobankIbanPrepaymentCandidate({ order: snapshot.order,
+      payerName: snapshot.order.customerName, paymentDate, paymentTime, statementAccountId: accountId, statementToken });
+    if (!stillActive()) {
+      await bot.sendMessage(chatId, 'Час діагностики минув. Платіж не прив’язували.');
+      return;
+    }
+    await bot.sendMessage(chatId, [
+      `🏦 Діагностика Monobank для <b>${escapeHtml(id)}</b>`,
+      `Завершені зарахування потрібної суми за день: ${report.amountCredits}.`,
+      `У вказану хвилину (Київ або Берлін): ${report.nearTimeCredits}.`,
+      `З них з іменем платника в API: ${report.nearTimeWithName}; з ім’ям як у картці: ${report.nearTimeWithMatchingName}; з відповідною сумою операції: ${report.nearTimeWithMatchingOperationAmount}.`,
+      'Платіж не прив’язували. Чеки не створювалися.'
+    ].join('\n'));
+  } catch (error) {
+    const explanation = MONO_CANDIDATE_ERRORS.get(error?.code) || MONO_BANK_ERRORS.get(error?.code) ||
+      'Не вдалося прочитати виписку за вказаний день.';
+    await bot.sendMessage(chatId, `⚠️ ${explanation} Платіж не прив’язували.`);
+  }
+}
+
 async function handleMonobankCandidate(bot, message, rawText, lambdaEvent) {
   const chatId = String(message.chat.id);
   if (!isPrivateBankOperator(message)) {
@@ -236,8 +300,7 @@ async function handleMonobankCandidate(bot, message, rawText, lambdaEvent) {
     return;
   }
   const [, id, paymentDate] = rawText.match(/^\/mono_find(?:@\w+)?[ \t]+([^\s]+)[ \t]+(\d{4}-\d{2}-\d{2})$/iu) ?? [];
-  const testDay = paymentDate ? new Date(`${paymentDate}T00:00:00.000Z`) : null;
-  if (!paymentDate || !Number.isFinite(testDay.getTime()) || !testDay.toISOString().startsWith(`${paymentDate}T`)) {
+  if (!validMonobankDay(paymentDate)) {
     await bot.sendMessage(chatId, 'Використайте /mono_find НОМЕР_КАРТКИ РРРР-ММ-ДД (дата переказу за Києвом).');
     return;
   }
@@ -1588,6 +1651,10 @@ async function handleMessage(bot, message, lambdaEvent) {
   }
   if (/^\/mono_find(?:@\w+)?(?:\s|$)/iu.test(rawText)) {
     await handleMonobankCandidate(bot, message, rawText, lambdaEvent);
+    return;
+  }
+  if (/^\/mono_probe(?:@\w+)?(?:\s|$)/iu.test(rawText)) {
+    await handleMonobankProbe(bot, message, rawText, lambdaEvent);
     return;
   }
   if (/^\/mono(?:@\w+)?(?:\s|$)/iu.test(rawText)) {

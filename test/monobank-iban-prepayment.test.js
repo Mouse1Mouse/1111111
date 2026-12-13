@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
-  MonobankIbanPrepaymentError, findMonobankIbanPrepaymentCandidate, resolveMonobankFopAccountId,
+  MonobankIbanPrepaymentError, diagnoseMonobankIbanPrepaymentCandidate, findMonobankIbanPrepaymentCandidate, resolveMonobankFopAccountId,
   verifyMonobankIbanPrepayment
 } from '../netlify/lib/monobank-iban-prepayment.js';
 import { createOrder } from '../netlify/lib/order-core.js';
@@ -441,4 +441,80 @@ test('fails closed on absent, competing, malformed, incomplete or expired candid
   }
   const full = Array.from({ length: 499 }, (_, index) => candidateRow({ id: 'other' + index, counterName: undefined }));
   await assert.rejects(find([candidateRow(), ...full]), hasCode('incomplete'));
+});
+
+const probeFixture = () => ({ ...candidateFixture(), paymentTime: '20:20' });
+
+test('diagnostic returns only five aggregate counts for two exact clock interpretations in one bank day', async () => {
+  const kyiv = unix(CANDIDATE_POSTED);
+  const berlin = kyiv + 3600;
+  const calls = [];
+  const result = await diagnoseMonobankIbanPrepaymentCandidate(probeFixture(), {
+    fetchImpl: async (url, opts) => {
+      calls.push({ url, opts });
+      return statement([
+        candidateRow({ id: 'kyiv-exact', time: kyiv }),
+        candidateRow({ id: 'kyiv-no-name', time: kyiv + 49, counterName: undefined }),
+        candidateRow({ id: 'berlin-mismatch', time: berlin + 59, counterName: 'Інший Тест Іванович' }),
+        candidateRow({ id: 'operation-differs', time: kyiv + 59, operationAmount: 19999 }),
+        candidateRow({ id: 'one-second-too-early', time: kyiv - 1 }),
+        candidateRow({ id: 'one-second-too-late', time: berlin + 60 }),
+        candidateRow({ id: 'outside-kyiv-date', time: unix('2026-11-30T22:00:00.000Z') }),
+        candidateRow({ id: 'different-amount', time: kyiv, amount: 19999 }),
+        candidateRow({ id: 'still-held', time: kyiv, hold: true }),
+        candidateRow({ id: 'debit', time: kyiv, amount: -20000, operationAmount: -20000 }),
+        candidateRow({ id: 'not-uah', time: kyiv, currencyCode: 840 })
+      ]);
+    }
+  });
+  const from = unix('2026-11-29T22:00:00.000Z');
+  const to = unix('2026-11-30T21:59:59.000Z');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, `https://api.monobank.ua/personal/statement/${encodeURIComponent(ACCOUNT)}/${from}/${to}`);
+  assert.equal(calls[0].opts.method, 'GET');
+  assert.equal(calls[0].opts.redirect, 'error');
+  assert.deepEqual(result, { amountCredits: 6, nearTimeCredits: 4, nearTimeWithName: 3,
+    nearTimeWithMatchingName: 2, nearTimeWithMatchingOperationAmount: 3 });
+});
+
+test('diagnostic does not include a Berlin-time alternative on the next Kyiv day', async () => {
+  const result = await diagnoseMonobankIbanPrepaymentCandidate({ ...probeFixture(), paymentTime: '23:59' }, fromRows([
+    candidateRow({ id: 'last-minute-kyiv', time: unix('2026-11-30T21:59:59.000Z'), counterName: ' ' }),
+    candidateRow({ id: 'last-minute-berlin', time: unix('2026-11-30T22:59:59.000Z') })
+  ]));
+  assert.deepEqual(result, { amountCredits: 1, nearTimeCredits: 1, nearTimeWithName: 0,
+    nearTimeWithMatchingName: 0, nearTimeWithMatchingOperationAmount: 1 });
+});
+
+test('diagnostic rejects invalid scope or strictly invalid date and minute before requesting statements', async () => {
+  const input = probeFixture();
+  let attempts = 0;
+  const fake = { fetchImpl: async () => { attempts++; return statement([candidateRow()]); } };
+  const probe = (patch, code) => assert.rejects(diagnoseMonobankIbanPrepaymentCandidate({ ...input, ...patch }, fake),
+    hasCode(code));
+  for (const paymentTime of [undefined, '', '2:20', '24:00', '20:60', '20:20:00', '20:20\n']) {
+    await probe({ paymentTime }, 'time_invalid');
+  }
+  await probe({ paymentDate: '2026-11-31' }, 'date_invalid');
+  await probe({ paymentDate: '2026-11-27' }, 'date_outside_window');
+  await probe({ order: { ...input.order, source: 'store' } }, 'order_ineligible');
+  await probe({ order: { ...input.order, receiptNumber: 'exists' } }, 'order_ineligible');
+  await probe({ statementAccountId: '0' }, 'not_configured');
+  assert.equal(attempts, 0);
+});
+
+test('diagnostic refuses malformed or potentially truncated statements and rate-limit failures without retries', async () => {
+  const input = probeFixture();
+  let attempts = 0;
+  await assert.rejects(diagnoseMonobankIbanPrepaymentCandidate(input, {
+    fetchImpl: async () => { attempts++; return new Response(TOKEN, { status: 429 }); }
+  }), hasCode('rate_limited'));
+  assert.equal(attempts, 1);
+  for (const invalid of [{}, candidateRow({ counterName: { value: 'unsupported' } }),
+    candidateRow({ operationAmount: '20000' })]) {
+    await assert.rejects(diagnoseMonobankIbanPrepaymentCandidate(input, fromRows([candidateRow(), invalid])),
+      hasCode('unavailable'));
+  }
+  const full = Array.from({ length: 500 }, (_, i) => candidateRow({ id: `capped-${i}`, counterName: undefined }));
+  await assert.rejects(diagnoseMonobankIbanPrepaymentCandidate(input, fromRows(full)), hasCode('incomplete'));
 });

@@ -419,3 +419,35 @@ test('candidate preview is private, date-limited, and requires one explicit, cur
     assert.equal(orderWrites(), 0);
     assert.doesNotMatch(JSON.stringify(messages), /candidate-bank-id|Another Buyer|synthetic-bank-statement-token/u);
   }));
+
+test('one-card prepayment diagnostic rejects other contexts and reports counts without a preview or binding', () =>
+  withFakeMonobank(async ({ calls, mock, creditReceived, say, bankCalls, accountCalls }) => {
+    process.env.MIVA_MONOBANK_PREPAYMENT = 'check';
+    const now = Date.now();
+    const start = new Date(now - 10_000).toISOString();
+    const day = kyivDate(creditReceived);
+    const minute = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Kyiv', hour: '2-digit',
+      minute: '2-digit', hourCycle: 'h23' }).format(new Date(creditReceived * 1000));
+    const probe = `/mono_probe ${ORDER_A} ${day} ${minute}`;
+    process.env.MIVA_MONOBANK_PILOT = `${ORDER_A}@${new Date(now - 7_200_000).toISOString()}`;
+    assert.match((await say(probe)).text, /не ввімкнено/u);
+    process.env.MIVA_MONOBANK_PILOT = `${ORDER_A}@${start}`;
+    assert.match((await say(`/mono_probe ${ORDER_B} ${day} ${minute}`)).text, /не ввімкнено/u);
+    assert.match((await say(probe, { id: 42, type: 'group' })).text, /лише в приватному/u);
+    assert.match((await say(`/mono_probe ${ORDER_A} ${day} 24:00`)).text, /ГГ:ХХ/u);
+    assert.equal(bankCalls(), 0);
+    assert.equal(accountCalls(), 0);
+
+    mock.expectCandidateDay = day;
+    mock.statementRows = [{ id: 'synthetic-credit-name-hidden', time: creditReceived,
+      hold: false, amount: 20000, operationAmount: 20000, currencyCode: 980 }];
+    const result = await say(probe);
+    assert.match(result.text, /Завершені зарахування потрібної суми за день: 1/u);
+    assert.match(result.text, /У вказану хвилину \(Київ або Берлін\): 1/u);
+    assert.match(result.text, /з іменем платника в API: 0; з ім’ям як у картці: 0; з відповідною сумою операції: 1/u);
+    assert.match(result.text, /Платіж не прив’язували\. Чеки не створювалися/u);
+    assert.doesNotMatch(result.text, /synthetic-credit-name-hidden/u);
+    assert.equal(result.reply_markup, undefined);
+    assert.equal(bankCalls(), 1);
+    assert.ok(!calls.some(({ kind, key }) => kind === 'put' && /^(orders|prepayments)\//u.test(key)));
+  }));
