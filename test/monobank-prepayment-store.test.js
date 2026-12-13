@@ -14,7 +14,8 @@ const proof = (card = order(), fields = {}) => ({ orderId: card.id, accountId: '
 const sideKey = id => `prepayments/monobank/v1/orders/${id}.json`;
 const isCredit = key => /^prepayments\/monobank\/v1\/credits\/[0-9a-f]{64}\.json$/.test(key);
 const candidateKey = (id, actor = '42') => `prepayments/monobank/v1/candidates/${id}-${actor}.json`;
-const isCandidate = key => /^prepayments\/monobank\/v1\/candidates\/[A-Za-z0-9_.-]+-[1-9][0-9]*\.json$/.test(key);
+const cardCandidateKey = (id, actor = '42') => `prepayments/monobank/v1/card-candidates/${id}-${actor}.json`;
+const isCandidate = key => /^prepayments\/monobank\/v1\/(?:card-)?candidates\/[A-Za-z0-9_.-]+-[1-9][0-9]*\.json$/.test(key);
 const orderKey = id => `orders/${id}.json`;
 const SITE_ID = 'e14ede62-afcc-48cb-8b64-f29e38370cc1';
 const FIXTURE_TOKEN = 'fake.lambda.token';
@@ -160,6 +161,58 @@ test('malformed, future, mismatched and uncertain candidate records never produc
   assert.equal((await failed.store.saveMonobankCandidate(candidateFixture(card, failed))).kind, 'store_unverified');
   assert.equal(failed.calls.filter(c => c.method === 'PUT').length, 1);
   assert.equal([...failed.rows.keys()].filter(isCandidate).length, 0);
+});
+
+test('private-card preview is stored separately from the pilot and binds to card, actor, nonce and five-minute age', async () => {
+  const card = order(); const db = fixture([card], { directApi: true });
+  const pilot = candidateFixture(card, db);
+  const { pilotStartedAt, ...fields } = pilot;
+  const candidate = { ...fields, nonce: 'Lu4yGCQkL_7fqRTofUiSsg' };
+  assert.deepEqual(await db.store.saveMonobankCandidate(pilot), { kind: 'saved' });
+  assert.deepEqual(await db.store.saveMonobankCardCandidate(pilot), { kind: 'candidate_unavailable' });
+  assert.deepEqual(await db.store.saveMonobankCardCandidate({ ...candidate, counterName: 'Synthetic payer' }), { kind: 'saved' });
+  assert.deepEqual(JSON.parse(db.rows.get(cardCandidateKey(card.id)).text), candidate);
+  assert.deepEqual(JSON.parse(db.rows.get(candidateKey(card.id)).text), pilot);
+  const read = (now, overrides = {}) => db.store.readMonobankCardCandidate({ orderId: card.id, reviewedBy: '42',
+    nonce: candidate.nonce, now, ...overrides });
+  const okAt = '2026-01-02T03:10:06.009Z';
+  assert.deepEqual(await read(okAt), { kind: 'candidate', candidate });
+  for (const [when, override] of [
+    ['2026-01-02T03:10:06.010Z', {}],
+    ['2026-01-02T03:05:06.009Z', {}],
+    [okAt, { nonce: pilot.nonce }],
+    [okAt, { reviewedBy: '43' }],
+    [okAt, { orderId: 'OTHER-CARD' }],
+    [okAt, { pilotStartedAt }]
+  ]) assert.deepEqual(await read(when, override), { kind: 'candidate_unavailable' });
+  assert.deepEqual(await db.store.readMonobankCandidate(candidateQuery({ ...candidate, pilotStartedAt }, okAt)),
+    { kind: 'candidate_unavailable' });
+  assert.deepEqual(db.calls.filter(c => c.method === 'PUT').map(c => [c.key, c.ifNoneMatch]),
+    [[candidateKey(card.id), '*'], [cardCandidateKey(card.id), '*']]);
+  assert.equal((await db.store.readVerifiedMonobankPrepayment(card.id)).kind, 'not_bound');
+});
+
+test('private-card preview replacement uses CAS and rejects reordered or wrong-scope stored records', async () => {
+  const card = order(); const db = fixture([card]);
+  const pilot = candidateFixture(card, db);
+  const { pilotStartedAt: ignored, ...first } = pilot;
+  const key = cardCandidateKey(card.id);
+  const next = { ...first, nonce: 'Lu4yGCQkL_7fqRTofUiSsg', createdAt: '2026-01-02T03:05:07.010Z' };
+  assert.equal((await db.store.saveMonobankCardCandidate(first)).kind, 'saved');
+  const previous = db.rows.get(key).etag;
+  db.intercept = call => call.method === 'PUT' ? new Response(null, { status: 412 }) : undefined;
+  assert.equal((await db.store.saveMonobankCardCandidate(next)).kind, 'candidate_unavailable');
+  db.intercept = null;
+  assert.equal((await db.store.saveMonobankCardCandidate(next)).kind, 'saved');
+  assert.equal(db.calls.filter(c => c.method === 'PUT').at(-1).ifMatch, previous);
+  const read = c => db.store.readMonobankCardCandidate({ orderId: card.id, reviewedBy: '42',
+    nonce: c.nonce, now: next.createdAt });
+  assert.deepEqual(await read(next), { kind: 'candidate', candidate: next });
+  assert.equal((await read(first)).kind, 'candidate_unavailable');
+  assert.equal((await db.store.saveMonobankCardCandidate(first)).kind, 'candidate_unavailable');
+  db.set(key, pilot);
+  assert.equal((await read(first)).kind, 'candidate_unavailable');
+  assert.equal((await db.store.saveMonobankCardCandidate(next)).kind, 'candidate_unavailable');
 });
 
 test('binds exact cents after three conditional, strongly read-back writes; replays only the local overlay', async () => {

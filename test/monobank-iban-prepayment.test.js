@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
-  MonobankIbanPrepaymentError, diagnoseMonobankIbanPrepaymentCandidate, findMonobankIbanPrepaymentCandidate, resolveMonobankFopAccountId,
-  verifyMonobankIbanPrepayment
+  MonobankIbanPrepaymentError, diagnoseMonobankIbanPrepaymentCandidate, findMonobankIbanPrepaymentCandidate,
+  findMonobankIbanPrepaymentCandidateForOrder, resolveMonobankFopAccountId, verifyMonobankIbanPrepayment
 } from '../netlify/lib/monobank-iban-prepayment.js';
 import { createOrder } from '../netlify/lib/order-core.js';
 
@@ -337,6 +337,51 @@ test('proposes only a matching payer, exact posted UAH amount and Kyiv date with
   assert.equal(opts.redirect, 'error');
   assert.deepEqual(result, { transactionId: TRANSACTION, receivedAt: CANDIDATE_POSTED, amountKopecks: 20000 });
   assert.ok(Object.isFrozen(result));
+});
+
+test('card search uses one bounded statement request, without a manually supplied date or bank reference', async () => {
+  const { order, statementAccountId, statementToken, payerName } = candidateFixture();
+  const requested = [];
+  const input = { order, statementAccountId, statementToken, payerName, now: '2026-12-05T10:00:00.000Z' };
+  const before = unix(CREATED) - 3 * DAY;
+  const after = unix(CREATED) + DAY;
+  const result = await findMonobankIbanPrepaymentCandidateForOrder(input, {
+    fetchImpl: async (url, opts) => {
+      requested.push([url, opts.method]);
+      return statement([
+        candidateRow(),
+        candidateRow({ id: 'outside-early', receiptId: null, time: before - 1 }),
+        candidateRow({ id: 'outside-late', receiptId: null, time: after + 1 }),
+        candidateRow({ id: 'wrong-name', receiptId: null, counterName: 'Інший Платник' }),
+        candidateRow({ id: 'wrong-sum', receiptId: null, amount: 19999 }),
+        candidateRow({ id: 'wrong-operation-sum', receiptId: null, operationAmount: 19999 }),
+        candidateRow({ id: 'unposted', receiptId: null, hold: true }),
+        candidateRow({ id: 'not-uah', receiptId: null, currencyCode: 978 })
+      ]);
+    }
+  });
+  assert.deepEqual(requested, [[`https://api.monobank.ua/personal/statement/${encodeURIComponent(ACCOUNT)}/${before}/${after}`, 'GET']]);
+  assert.deepEqual(result, { transactionId: TRANSACTION, receivedAt: CANDIDATE_POSTED, amountKopecks: 20000 });
+  assert.ok(Object.isFrozen(result));
+});
+
+test('card search excludes future credits, refuses competing matches, and leaves the date command strict', async () => {
+  const { order, statementAccountId, statementToken, now, payerName } = candidateFixture();
+  const input = { order, statementAccountId, statementToken, now, payerName };
+  const nextSecond = unix(now) + 1;
+  const bank = fromRows([candidateRow({ time: nextSecond })]);
+  await assert.rejects(findMonobankIbanPrepaymentCandidateForOrder(input, bank), hasCode('not_found'));
+  await assert.rejects(findMonobankIbanPrepaymentCandidateForOrder(input, fromRows([
+    candidateRow(),
+    candidateRow({ id: 'another-candidate', receiptId: 'other-receipt', time: unix(POSTED) })
+  ])), hasCode('ambiguous'));
+  await assert.rejects(findMonobankIbanPrepaymentCandidateForOrder(input, fromRows([
+    candidateRow(),
+    candidateRow({ id: 'other-credit', receiptId: TRANSACTION, amount: 50000, operationAmount: 50000 })
+  ])), hasCode('ambiguous'));
+  await assert.rejects(findMonobankIbanPrepaymentCandidate(input, {
+    fetchImpl: async () => assert.fail('missing day must fail before contacting the bank')
+  }), hasCode('date_invalid'));
 });
 
 test('allows an omitted patronymic only when both name words match the bank payer exactly', async () => {

@@ -408,13 +408,7 @@ export async function diagnoseMonobankIbanPrepaymentCandidate(input = {}, { fetc
   return Object.freeze(summary);
 }
 
-/**
- * Suggest one posted credit only; never return a trusted attestation or
- * write/claim anything. The authenticated operator still checks payment
- * purpose/order ownership before confirming. The caller must enforce the
- * single-order pilot, and never allow inbound customer text as payerName.
- */
-export async function findMonobankIbanPrepaymentCandidate(input = {}, { fetchImpl = globalThis.fetch } = {}) {
+async function findMonobankStatementCandidate(input, fetchImpl, useOrderWindow) {
   if (!record(input)) fail('order_ineligible');
   const { order, payerName, paymentDate, statementToken, statementAccountId,
     now = new Date().toISOString() } = input;
@@ -424,7 +418,9 @@ export async function findMonobankIbanPrepaymentCandidate(input = {}, { fetchImp
   if (!payer) fail('payer_invalid');
   const bounds = statementOrderBounds(order, parseTime(now));
   const { amountKopecks } = bounds;
-  const { from, to } = restrictToKyivDate(bounds, paymentDate);
+  const { from, to } = useOrderWindow
+    ? { from: bounds.from, to: Math.min(bounds.to, Math.floor((bounds.createdMs + DAY_MS) / 1000)) }
+    : restrictToKyivDate(bounds, paymentDate);
   const credit = { from, to, amountKopecks, existingTransactionId: order.prepaymentTransactionId };
   const rows = await readStatementRows({ statementAccountId, statementToken, from, to }, fetchImpl);
   let match;
@@ -439,6 +435,24 @@ export async function findMonobankIbanPrepaymentCandidate(input = {}, { fetchImp
   // An ID appearing elsewhere as an ID or receipt reference would be ambiguous on confirmation.
   if (rows.some((row) => row !== match && (row.id === match.id || row.receiptId === match.id))) fail('ambiguous');
   return Object.freeze({ transactionId: match.id, receivedAt: new Date(match.time * 1000).toISOString(), amountKopecks });
+}
+
+/**
+ * Suggest one exact credit for the operator-supplied Kyiv day. The caller
+ * enforces the single-order pilot; this lookup never claims the credit.
+ */
+export function findMonobankIbanPrepaymentCandidate(input = {}, { fetchImpl = globalThis.fetch } = {}) {
+  return findMonobankStatementCandidate(input, fetchImpl, false);
+}
+
+/**
+ * Suggest one credit for an authorized order-card lookup, from the existing
+ * pre-card lookback to at most 24 hours after card creation. The caller
+ * authorizes each lookup, takes the payer name from a verified stored card,
+ * and requires the operator to confirm the credit belongs to the order.
+ */
+export function findMonobankIbanPrepaymentCandidateForOrder(input = {}, { fetchImpl = globalThis.fetch } = {}) {
+  return findMonobankStatementCandidate(input, fetchImpl, true);
 }
 
 /**

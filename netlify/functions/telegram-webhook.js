@@ -33,8 +33,8 @@ import {
 import { createPackingLabelDocument } from '../lib/packing-label.js';
 import { exactKopecks } from '../lib/exact-kopecks.js';
 import {
-  diagnoseMonobankIbanPrepaymentCandidate, findMonobankIbanPrepaymentCandidate, resolveMonobankFopAccountId,
-  verifyMonobankIbanPrepayment
+  diagnoseMonobankIbanPrepaymentCandidate, findMonobankIbanPrepaymentCandidate,
+  findMonobankIbanPrepaymentCandidateForOrder, resolveMonobankFopAccountId, verifyMonobankIbanPrepayment
 } from '../lib/monobank-iban-prepayment.js';
 import { createMonobankPrepaymentStore, MONOBANK_CANDIDATE_TTL_MS } from '../lib/monobank-prepayment-store.js';
 import { MONOBANK_PRECARD_LOOKBACK_DAYS } from '../lib/monobank-prepayment-window.js';
@@ -139,10 +139,10 @@ const monobankBindings = (lambdaEvent) => createMonobankPrepaymentStore({ fetchI
   uncachedEdgeURL: process.env.MIVA_MONOBANK_BLOBS_UNCACHED_URL,
   applyVerifiedCredit: applyVerifiedMonobankCredit });
 
-async function getOrder(id, lambdaEvent, { pilot = false } = {}) {
+async function getOrder(id, lambdaEvent, { pilot = false, bankCard = false } = {}) {
   const order = await getCanonicalOrder(id);
   // The scoped card can still display an existing binding after the pilot expires.
-  if ((!monobankPrepaymentEnabled() && (!pilot || monobankPilotCard(id) === null)) ||
+  if ((!bankCard && !monobankPrepaymentEnabled() && (!pilot || monobankPilotCard(id) === null)) ||
       !MONO_ORDER_ID.test(id) || order?.id !== id || !canBindMonobankPrepayment(order)) {
     return order;
   }
@@ -194,6 +194,19 @@ function isPrivateBankOperator(update) {
   // Preserve the single-owner deployment, not legacy group or multi-chat access.
   const legacyIds = [...new Set(parseChatIds(process.env.TELEGRAM_CHAT_IDS))];
   return legacyIds.length === 1 && legacyIds[0] === senderId;
+}
+
+function monobankCardOperator(update) {
+  // Keep the new workflow opt-in and limited to the explicit, verified pair.
+  return process.env.MIVA_MONOBANK_CARD_RECONCILIATION === 'enabled' &&
+    /^(?:check|enabled)$/u.test(process.env.MIVA_MONOBANK_PREPAYMENT ?? '') &&
+    typeof process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS === 'string' &&
+    monobankStatementConfigured() && isPrivateBankOperator(update);
+}
+
+function canSearchMonobankCard(order) {
+  return order?.source === 'instagram' && typeof order.id === 'string' && MONO_ORDER_ID.test(order.id) &&
+    canBindMonobankPrepayment(order) && !order.monobankPrepaymentEvidence;
 }
 
 function monobankPrompt(order) {
@@ -333,15 +346,21 @@ async function handleMonobankCandidate(bot, message, rawText, lambdaEvent) {
     await bot.sendMessage(chatId, 'Використайте /mono_find НОМЕР_КАРТКИ РРРР-ММ-ДД (дата переказу за Києвом).');
     return;
   }
-  const pilotStartedAt = activeMonobankPilotStart(id);
-  if (!pilotStartedAt || !monobankStatementConfigured()) {
+  await proposeMonobankCandidate(bot, chatId, id, lambdaEvent, { paymentDate, dryRun: Boolean(dryRun) });
+}
+
+async function proposeMonobankCandidate(bot, chatId, id, lambdaEvent, { paymentDate, dryRun = false, cardOperator = null }) {
+  const pilotStartedAt = cardOperator ? null : activeMonobankPilotStart(id);
+  const stillActive = cardOperator
+    ? () => monobankCardOperator(cardOperator) : () => activeMonobankPilotStart(id) === pilotStartedAt && pilotStartedAt !== null;
+  if (!MONO_ORDER_ID.test(id) || !stillActive() || !monobankStatementConfigured()) {
     await bot.sendMessage(chatId, 'Пошук переказу для цієї картки зараз не ввімкнено.');
     return;
   }
   try {
     const bindings = monobankBindings(lambdaEvent);
     const snapshot = await bindings.readOrder(id);
-    if (snapshot.kind !== 'found' || snapshot.order.id !== id || !canBindMonobankPrepayment(snapshot.order)) {
+    if (snapshot.kind !== 'found' || snapshot.order.id !== id || !canSearchMonobankCard(snapshot.order)) {
       await bot.sendMessage(chatId, 'Картку не вдалося перевірити для звірки. Виписку не запитували.');
       return;
     }
@@ -352,7 +371,6 @@ async function handleMonobankCandidate(bot, message, rawText, lambdaEvent) {
         : 'Стан прив’язки не підтверджено. Виписку не запитували.');
       return;
     }
-    const stillActive = () => activeMonobankPilotStart(id) === pilotStartedAt;
     if (!stillActive()) {
       await bot.sendMessage(chatId, 'Час тестової звірки минув. Виписку не запитували.');
       return;
@@ -370,7 +388,8 @@ async function handleMonobankCandidate(bot, message, rawText, lambdaEvent) {
       return;
     }
     const createdAt = new Date().toISOString();
-    const match = await findMonobankIbanPrepaymentCandidate({ order: snapshot.order, payerName: snapshot.order.customerName,
+    const lookup = cardOperator ? findMonobankIbanPrepaymentCandidateForOrder : findMonobankIbanPrepaymentCandidate;
+    const match = await lookup({ order: snapshot.order, payerName: snapshot.order.customerName,
       paymentDate, statementAccountId: accountId, statementToken, now: createdAt });
     if (!stillActive()) {
       await bot.sendMessage(chatId, 'Час тестової звірки минув. Платіж не прив’язували.');
@@ -387,8 +406,10 @@ async function handleMonobankCandidate(bot, message, rawText, lambdaEvent) {
       return;
     }
     const nonce = randomBytes(16).toString('base64url');
-    const saved = await bindings.saveMonobankCandidate({ ...match, orderId: id, reviewedBy: chatId, nonce, pilotStartedAt,
-      createdAt, expectedEtag: snapshot.etag, accountId });
+    const candidate = { ...match, orderId: id, reviewedBy: chatId, nonce, createdAt, expectedEtag: snapshot.etag, accountId };
+    const saved = cardOperator
+      ? await bindings.saveMonobankCardCandidate(candidate)
+      : await bindings.saveMonobankCandidate({ ...candidate, pilotStartedAt });
     if (saved.kind !== 'saved' || !stillActive()) {
       await bot.sendMessage(chatId, 'Не вдалося підготувати підтвердження. Платіж не прив’язували.');
       return;
@@ -398,28 +419,38 @@ async function handleMonobankCandidate(bot, message, rawText, lambdaEvent) {
       `Зараховано: ${escapeHtml(time)} (Київ). Ім’я та прізвище платника збігаються з карткою.`,
       'Звірте у Monobank час, платника й призначення. Підтверджуйте лише переказ за IBAN саме за це замовлення. Діє до 5 хвилин. Чек не створюється.'
     ].join('\n'), { reply_markup: { inline_keyboard: [[{
-      text: 'Підтвердити цей переказ', callback_data: `mono_pick:${nonce}`
+      // One prefix byte + at most 40 ID bytes + colon + 22 nonce bytes.
+      text: 'Підтвердити цей переказ', callback_data: cardOperator ? `~${id}:${nonce}` : `mono_pick:${nonce}`
     }]] } });
   } catch (error) {
-    const explanation = MONO_CANDIDATE_ERRORS.get(error?.code) || MONO_BANK_ERRORS.get(error?.code) ||
-      'Підготувати звірку не вдалося.';
+    const cardExplanation = cardOperator && ({
+      monobank_statement_not_found: 'Не знайдено переказу, де збігаються сума та ім’я. Перевірте виписку вручну.',
+      monobank_statement_ambiguous: 'Знайдено кілька можливих переказів. Бот нічого не вибрав — перевірте виписку вручну.'
+    })[error?.code];
+    const explanation = cardExplanation || MONO_CANDIDATE_ERRORS.get(error?.code) ||
+      MONO_BANK_ERRORS.get(error?.code) || 'Підготувати звірку не вдалося.';
     await bot.sendMessage(chatId, `⚠️ ${explanation} Платіж не прив’язували.`);
   }
 }
 
-async function confirmMonobankCandidate(bot, callback, nonce, lambdaEvent) {
+async function confirmMonobankCandidate(bot, callback, nonce, lambdaEvent, cardId = null) {
   const chat = callback.message?.chat;
   const chatId = String(chat?.id ?? '');
-  const id = (process.env.MIVA_MONOBANK_PILOT ?? '').split('@', 1)[0];
-  const pilotStartedAt = activeMonobankPilotStart(id);
-  if (!pilotStartedAt || !isPrivateBankOperator({ chat, from: callback.from }) || !MONO_CANDIDATE_NONCE.test(nonce)) {
+  const id = cardId ?? (process.env.MIVA_MONOBANK_PILOT ?? '').split('@', 1)[0];
+  const actor = { chat, from: callback.from };
+  const pilotStartedAt = cardId ? null : activeMonobankPilotStart(id);
+  const stillActive = cardId ? () => monobankCardOperator(actor)
+    : () => isPrivateBankOperator(actor) && pilotStartedAt !== null && activeMonobankPilotStart(id) === pilotStartedAt;
+  if (!MONO_ORDER_ID.test(id) || !stillActive() || !MONO_CANDIDATE_NONCE.test(nonce)) {
     await bot.sendMessage(chatId, 'Підтвердження недоступне в цьому чаті або тест уже закінчився.');
     return;
   }
   const bindings = monobankBindings(lambdaEvent);
-  const preview = await bindings.readMonobankCandidate({ orderId: id, reviewedBy: chatId, nonce, pilotStartedAt,
-    now: new Date().toISOString() });
-  if (preview.kind !== 'candidate' || activeMonobankPilotStart(id) !== pilotStartedAt ||
+  const lookup = { orderId: id, reviewedBy: chatId, nonce, now: new Date().toISOString() };
+  const preview = cardId
+    ? await bindings.readMonobankCardCandidate(lookup)
+    : await bindings.readMonobankCandidate({ ...lookup, pilotStartedAt });
+  if (preview.kind !== 'candidate' || !stillActive() ||
       Date.now() - Date.parse(preview.candidate.createdAt) >= MONOBANK_CANDIDATE_TTL_MS) {
     await bot.sendMessage(chatId, 'Це підтвердження вже неактуальне. Платіж не прив’язували.');
     return;
@@ -430,8 +461,12 @@ async function confirmMonobankCandidate(bot, callback, nonce, lambdaEvent) {
     currency: 'UAH', direction: 'credit', status: 'completed', source: 'monobank_iban', confirmed: true
   } });
   if (result.kind === 'bound') {
-    await bot.sendMessage(chatId,
-      `✅ Платіж звірено й прив’язано до картки <b>${escapeHtml(id)}</b>. Чеки не створювалися.`);
+    const status = `✅ Платіж звірено й прив’язано до картки <b>${escapeHtml(id)}</b>. Чеки не створювалися.`;
+    if (cardId) {
+      await bot.sendMessage(chatId, `${formatOrderHtml(result.order)}\n\n${status}`, {
+        reply_markup: orderButtons(result.order, { bankCard: true })
+      });
+    } else await bot.sendMessage(chatId, status);
   } else {
     const explanation = result.kind === 'credit_already_claimed' || result.kind === 'order_already_claimed'
       ? 'Платіж або картка вже мають прив’язку. Повторно нічого не прив’язували.'
@@ -628,9 +663,11 @@ async function getSessionForInput(chatId) {
   return getSessionForModes(chatId, INPUT_SESSION_MODES);
 }
 
-function orderButtons(order) {
+function orderButtons(order, { bankCard = false } = {}) {
   const rows = [];
-  if (monobankPrepaymentEnabled() && MONO_ORDER_ID.test(order.id) && canBindMonobankPrepayment(order) &&
+  if (bankCard && canSearchMonobankCard(order)) {
+    rows.push([{ text: '🏦 Звірити з Monobank', callback_data: `mono_card:${order.id}` }]);
+  } else if (monobankPrepaymentEnabled() && MONO_ORDER_ID.test(order.id) && canBindMonobankPrepayment(order) &&
       !order.monobankPrepaymentEvidence) {
     rows.push([{ text: '🏦 Звірити передоплату Monobank', callback_data: `mono_verify:${order.id}` }]);
   }
@@ -666,9 +703,9 @@ function orderButtons(order) {
   return rows.length ? { inline_keyboard: rows } : undefined;
 }
 
-async function sendOrder(bot, chatId, order, receiptInstructions = false) {
+async function sendOrder(bot, chatId, order, receiptInstructions = false, options = {}) {
   return bot.sendMessage(chatId, formatOrderHtml(order, { receiptInstructions }), {
-    reply_markup: orderButtons(order)
+    reply_markup: orderButtons(order, options)
   });
 }
 
@@ -1271,7 +1308,7 @@ async function handleNewOrderStep(bot, chatId, text, session) {
   });
 }
 
-async function handleSessionInput(bot, chatId, text, session, lambdaEvent) {
+async function handleSessionInput(bot, chatId, text, session, lambdaEvent, options = {}) {
   if (session.mode === 'await_order_input') {
     return handleTextOrder(bot, chatId, text, session.previewMessageId);
   }
@@ -1288,7 +1325,7 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent) {
       );
       return;
     }
-    const order = await getOrder(session.orderId, lambdaEvent);
+    const order = await getOrder(session.orderId, lambdaEvent, options);
     if (!order || order.status !== ORDER_STATUSES.READY_TO_SHIP || order.ttn) {
       await clearSession(chatId);
       await bot.sendMessage(chatId, 'Замовлення вже не готове до створення нової ТТН. Відкрийте його ще раз.');
@@ -1350,7 +1387,7 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent) {
 
   if (session.mode === 'await_np_city_correction') {
     const city = cleanText(text, 120);
-    const order = await getOrder(session.orderId, lambdaEvent);
+    const order = await getOrder(session.orderId, lambdaEvent, options);
     if (!order || order.status !== ORDER_STATUSES.READY_TO_SHIP || order.ttn) {
       await clearSession(chatId);
       await bot.sendMessage(chatId, 'Замовлення вже не готове до створення нової ТТН. Відкрийте його ще раз.');
@@ -1489,7 +1526,7 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent) {
 
   if (session.mode === 'await_order_edit') {
     const config = ORDER_EDIT_FIELDS[session.field];
-    const order = await getOrder(session.orderId, lambdaEvent);
+    const order = await getOrder(session.orderId, lambdaEvent, options);
     if (!config || !order) {
       await clearSession(chatId);
       await bot.sendMessage(chatId, 'Редагування вже неактуальне. Відкрийте замовлення ще раз.');
@@ -1524,7 +1561,7 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent) {
         chatId,
         session.previewMessageId,
         `${formatOrderHtml(updated)}\n\n✅ Поле «${escapeHtml(config.label)}» оновлено.${correction}`,
-        { reply_markup: orderButtons(updated) }
+        { reply_markup: orderButtons(updated, options) }
       );
     } catch (error) {
       const message = error?.message === 'Order already has TTN'
@@ -1541,18 +1578,18 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent) {
       await bot.sendMessage(chatId, 'Введіть коректний номер ТТН.');
       return;
     }
-    const order = await getOrder(session.orderId, lambdaEvent);
+    const order = await getOrder(session.orderId, lambdaEvent, options);
     if (!order) throw new Error('Order not found');
     const updated = prepareFiscalReceiptDraft(attachTtn(order, text));
     await saveOrder(updated);
     await clearSession(chatId);
     await sendMainMenu(bot, chatId, '✅ ТТН додано.');
-    await sendOrder(bot, chatId, updated);
+    await sendOrder(bot, chatId, updated, false, options);
     return;
   }
 
   if (session.mode === 'await_receipt') {
-    const order = await getOrder(session.orderId, lambdaEvent);
+    const order = await getOrder(session.orderId, lambdaEvent, options);
     if (!order) throw new Error('Order not found');
     const updated = markReceiptDone(order, text);
     await saveOrder(updated);
@@ -1602,19 +1639,21 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent) {
   await sendMainMenu(bot, chatId, 'Не вдалося зчитати поточний крок. Дані не видалено — повторіть останню дію кнопкою.');
 }
 
-async function showOrders(bot, chatId) {
+async function showOrders(bot, chatId, { bankCard = false } = {}) {
   const orders = await listOrders({ limit: 20 });
   if (!orders.length) {
     await sendMainMenu(bot, chatId, 'Активних замовлень немає. Можна створити нове:');
     return;
   }
-  const lines = orders.map((order) => [
-    `<b>${order.id}</b> · ${order.customerName}`,
+  const lines = orders.map((order, index) => [
+    `${bankCard ? `${index + 1}. ` : ''}<b>${escapeHtml(order.id)}</b> · ${escapeHtml(order.customerName)}`,
     `${money(order.totalAmount)} · ${statusLabel(order.status)}`,
-    `/order_${order.id}`
+    ...(bankCard ? [] : [`/order_${order.id}`])
   ].join('\n'));
+  const openButtons = bankCard ? orders.flatMap((order, index) => MONO_ORDER_ID.test(order.id)
+    ? [[{ text: `${index + 1}. Відкрити ${order.id}`, callback_data: `mono_open:${order.id}` }]] : []) : [];
   await bot.sendMessage(chatId, `<b>Активні замовлення</b>\n\n${lines.join('\n\n')}`, {
-    reply_markup: MAIN_KEYBOARD
+    reply_markup: openButtons.length ? { inline_keyboard: openButtons } : MAIN_KEYBOARD
   });
 }
 
@@ -1668,7 +1707,7 @@ async function showOrder(bot, chatId, id, lambdaEvent, options) {
     await bot.sendMessage(chatId, `Замовлення <b>${escapeHtml(cleanText(id, 40))}</b> не знайдено.`);
     return;
   }
-  await sendOrder(bot, chatId, order, order.status === ORDER_STATUSES.READY_FOR_RECEIPT);
+  await sendOrder(bot, chatId, order, order.status === ORDER_STATUSES.READY_FOR_RECEIPT, options);
 }
 
 async function handleMessage(bot, message, lambdaEvent) {
@@ -1712,7 +1751,7 @@ async function handleMessage(bot, message, lambdaEvent) {
     return;
   }
   if (/^\/orders(?:@\w+)?$/i.test(text) || text === MENU_BUTTONS.ORDERS) {
-    await showOrders(bot, chatId);
+    await showOrders(bot, chatId, { bankCard: monobankCardOperator(message) });
     return;
   }
   if (/^\/cash(?:@\w+)?$/i.test(text) || text === MENU_BUTTONS.CASH) {
@@ -1729,13 +1768,16 @@ async function handleMessage(bot, message, lambdaEvent) {
     return;
   }
   if (/^\/order(?:@\w+)?[ _]+/i.test(text)) {
-    await showOrder(bot, chatId, extractOrderId(text), lambdaEvent, { pilot: isPrivateBankOperator(message) });
+    await showOrder(bot, chatId, extractOrderId(text), lambdaEvent, {
+      pilot: isPrivateBankOperator(message), bankCard: monobankCardOperator(message)
+    });
     return;
   }
 
   const session = await getSessionForInput(chatId);
   if (session) {
-    await handleSessionInput(bot, chatId, session.mode === 'await_order_input' ? rawText : text, session, lambdaEvent);
+    await handleSessionInput(bot, chatId, session.mode === 'await_order_input' ? rawText : text, session, lambdaEvent,
+      { bankCard: monobankCardOperator(message) });
     return;
   }
   if (looksLikeCopiedOrder(rawText)) {
@@ -1750,6 +1792,10 @@ async function handleCallback(bot, callback, lambdaEvent) {
   const callbackParts = String(callback.data || '').split(':');
   const action = callbackParts[0];
   const id = callbackParts.at(-1);
+  const cardOperator = { chat: callback.message?.chat, from: callback.from };
+  const bankCard = monobankCardOperator(cardOperator);
+  const cardOptions = { bankCard };
+  const buttons = order => orderButtons(order, cardOptions);
   try {
     await bot.answerCallbackQuery(callback.id);
   } catch (error) {
@@ -1758,6 +1804,26 @@ async function handleCallback(bot, callback, lambdaEvent) {
 
   if (action === 'mono_pick') {
     if (callbackParts.length === 2) await confirmMonobankCandidate(bot, callback, id, lambdaEvent);
+    return;
+  }
+
+  if (action.startsWith('~')) {
+    const cardId = action.slice(1);
+    if (callbackParts.length === 2 && MONO_ORDER_ID.test(cardId)) {
+      await confirmMonobankCandidate(bot, callback, id, lambdaEvent, cardId);
+    }
+    return;
+  }
+
+  if (action === 'mono_card') {
+    if (callbackParts.length === 2) await proposeMonobankCandidate(bot, chatId, id, lambdaEvent, { cardOperator });
+    return;
+  }
+
+  if (action === 'mono_open') {
+    if (callbackParts.length === 2 && bankCard && MONO_ORDER_ID.test(id)) {
+      await showOrder(bot, chatId, id, lambdaEvent, cardOptions);
+    }
     return;
   }
 
@@ -1877,7 +1943,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
 
   if (action === 'np_cancel') {
     await clearSession(chatId);
-    const cancelledOrder = await getOrder(id, lambdaEvent);
+    const cancelledOrder = await getOrder(id, lambdaEvent, cardOptions);
     await replaceOrSendMessage(
       bot,
       chatId,
@@ -1885,7 +1951,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
       cancelledOrder
         ? `${formatOrderHtml(cancelledOrder)}\n\nСтворення ТТН скасовано.`
         : 'Створення ТТН скасовано.',
-      { reply_markup: cancelledOrder ? orderButtons(cancelledOrder) : { inline_keyboard: [] } }
+      { reply_markup: cancelledOrder ? buttons(cancelledOrder) : { inline_keyboard: [] } }
     );
     return;
   }
@@ -2011,7 +2077,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
       chatId,
       callback.message?.message_id,
       formatOrderHtml(order),
-      { reply_markup: orderButtons(order) }
+      { reply_markup: buttons(order) }
     );
     return;
   }
@@ -2022,7 +2088,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
       await bot.sendMessage(chatId, 'Це підтвердження вже неактуальне. Перевірте /orders.');
       return;
     }
-    const existing = await getOrder(id, lambdaEvent);
+    const existing = await getOrder(id, lambdaEvent, cardOptions);
     const order = existing || await saveOrder(session.draft);
     await clearSession(chatId);
     await replaceOrSendMessage(
@@ -2030,7 +2096,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
       chatId,
       callback.message?.message_id,
       formatOrderHtml(order),
-      { reply_markup: orderButtons(order) }
+      { reply_markup: buttons(order) }
     );
     return;
   }
@@ -2142,7 +2208,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
     return;
   }
 
-  const order = await getOrder(id, lambdaEvent);
+  const order = await getOrder(id, lambdaEvent, cardOptions);
   if (!order) {
     await bot.sendMessage(chatId, 'Замовлення не знайдено.');
     return;
@@ -2220,7 +2286,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
   if (action === 'order_back') {
     await clearSession(chatId);
     await replaceOrSendMessage(bot, chatId, callback.message?.message_id, formatOrderHtml(order), {
-      reply_markup: orderButtons(order)
+      reply_markup: buttons(order)
     });
     return;
   }
@@ -2296,7 +2362,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
         chatId,
         callback.message?.message_id,
         `${formatOrderHtml(order)}\n\n❌ ${escapeHtml(shipmentErrorText(error))}`,
-        { reply_markup: orderButtons(order) }
+        { reply_markup: buttons(order) }
       );
     }
     return;
@@ -2350,7 +2416,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
         chatId,
         callback.message?.message_id,
         `${formatOrderHtml(order)}\n\n❌ ${escapeHtml(shipmentErrorText(error))}`,
-        { reply_markup: orderButtons(order) }
+        { reply_markup: buttons(order) }
       );
     }
     return;
@@ -2393,7 +2459,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
         chatId,
         messageId,
         `${formatOrderHtml(order)}\n\nУ замовленні вже є ТТН <b>${escapeHtml(order.ttn)}</b>. Нову ТТН не створено.`,
-        { reply_markup: orderButtons(order) }
+        { reply_markup: buttons(order) }
       );
       return;
     }
@@ -2408,7 +2474,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
           chatId,
           messageId,
           `${formatOrderHtml(order)}\n\nПідготовка ТТН уже неактуальна. Натисніть «Створити ТТН автоматично» ще раз.`,
-          { reply_markup: orderButtons(order) }
+          { reply_markup: buttons(order) }
         );
         return;
       }
@@ -2428,7 +2494,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
           chatId,
           messageId,
           `${formatOrderHtml(order)}\n\n❌ ${escapeHtml(shipmentErrorText(error))}`,
-          { reply_markup: orderButtons(order) }
+          { reply_markup: buttons(order) }
         );
         return;
       }
@@ -2458,7 +2524,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
     }
     if (claim.kind !== 'claimed') {
       const existingAction = await getAction('create-ttn', id);
-      const currentOrder = await getOrder(id, lambdaEvent);
+      const currentOrder = await getOrder(id, lambdaEvent, cardOptions);
       const actionTtn = existingAction?.ttn || currentOrder?.ttn;
       await replaceOrSendMessage(
         bot,
@@ -2467,7 +2533,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
         actionTtn
           ? `${formatOrderHtml(currentOrder || order)}\n\n✅ ТТН уже створено: <b>${escapeHtml(actionTtn)}</b>`
           : '⚠️ Попереднє створення ТТН виконується або його результат невідомий. Не запускайте повторно: перевірте накладні в кабінеті Нової пошти.',
-        { reply_markup: actionTtn ? orderButtons(currentOrder || order) : { inline_keyboard: [] } }
+        { reply_markup: actionTtn ? buttons(currentOrder || order) : { inline_keyboard: [] } }
       );
       return;
     }
@@ -2493,7 +2559,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
         'Натисніть кнопку етикетки нижче, щоб отримати PDF зі штрихкодом.',
         '',
         formatOrderHtml(updated)
-      ].filter(Boolean).join('\n'), { reply_markup: orderButtons(updated) });
+      ].filter(Boolean).join('\n'), { reply_markup: buttons(updated) });
     } catch (error) {
       try {
         await logBotError(chatId, 'nova_poshta', error, order, { shipmentDescription: shipment?.description });
@@ -2589,10 +2655,14 @@ async function handleCallback(bot, callback, lambdaEvent) {
       ].join('\n'),
       {
         reply_markup: {
-          inline_keyboard: [[
-            { text: '✅ Так, створити ТТН', callback_data: `np_prepare:${id}` },
-            { text: '⏳ Не зараз', callback_data: `order_back:${id}` }
-          ]]
+          inline_keyboard: [
+            ...(bankCard && canSearchMonobankCard(updated)
+              ? [[{ text: '🏦 Звірити з Monobank', callback_data: `mono_card:${id}` }]] : []),
+            [
+              { text: '✅ Так, створити ТТН', callback_data: `np_prepare:${id}` },
+              { text: '⏳ Не зараз', callback_data: `order_back:${id}` }
+            ]
+          ]
         }
       }
     );
@@ -2635,7 +2705,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
   }
   if (action === 'novapay_cancel') {
     await replaceOrSendMessage(bot, chatId, callback.message?.message_id, formatOrderHtml(order), {
-      reply_markup: orderButtons(order)
+      reply_markup: buttons(order)
     });
     return;
   }
@@ -2656,7 +2726,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
       `Розрахункова післяплата: ${money(settlement.grossAmount)}, комісія: ${money(settlement.feeAmount)}, очікуване зарахування: ${money(settlement.netAmount)}.`,
       'Сформовано локальну чернетку на повну суму продажу. Це не фіскальний чек і не підтвердження його створення в Checkbox.'
     ].join('\n'));
-    await sendOrder(bot, chatId, updated, true);
+    await sendOrder(bot, chatId, updated, true, cardOptions);
     return;
   }
   if (action === 'fiscal_preview') {
@@ -2709,7 +2779,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
     await replaceOrSendMessage(bot, chatId, callback.message?.message_id, formatOrderHtml(order, {
       receiptInstructions: true
     }), {
-      reply_markup: orderButtons(order)
+      reply_markup: buttons(order)
     });
     return;
   }

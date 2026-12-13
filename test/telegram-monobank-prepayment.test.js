@@ -24,7 +24,7 @@ async function withFakeMonobank(run) {
     MIVA_MONOBANK_OPERATOR_CHAT_ID: undefined, MIVA_MONOBANK_OPERATOR_CHAT_IDS: undefined,
     TELEGRAM_BOT_TOKEN: 'synthetic-bot-token',
     TELEGRAM_WEBHOOK_SECRET: 'synthetic-webhook-secret', MIVA_MONOBANK_PREPAYMENT: 'enabled',
-    MIVA_MONOBANK_PILOT: undefined,
+    MIVA_MONOBANK_PILOT: undefined, MIVA_MONOBANK_CARD_RECONCILIATION: undefined,
     MONOBANK_STATEMENT_TOKEN: BANK_TOKEN, MONOBANK_STATEMENT_ACCOUNT_ID: undefined,
     MONOBANK_STATEMENT_FOP_IBAN: FOP_IBAN_FINGERPRINT,
     MONOBANK_TOKEN: 'synthetic-merchant-token', MIVA_MONOBANK_BLOBS_UNCACHED_URL: undefined,
@@ -130,8 +130,8 @@ async function withFakeMonobank(run) {
     }
     if (url.hostname === 'api.telegram.org') {
       const operation = url.pathname.split('/').at(-1);
-      assert.ok(['sendMessage', 'answerCallbackQuery'].includes(operation));
-      if (operation === 'sendMessage') messages.push(JSON.parse(options.body));
+      assert.ok(['sendMessage', 'editMessageText', 'answerCallbackQuery'].includes(operation));
+      if (operation !== 'answerCallbackQuery') messages.push(JSON.parse(options.body));
       return Response.json({ ok: true, result: { message_id: 7 } });
     }
     assert.fail(`Forbidden network destination: ${url.hostname}`);
@@ -461,4 +461,86 @@ test('one-card prepayment diagnostic rejects other contexts and reports counts w
     assert.equal(result.reply_markup, undefined);
     assert.equal(bankCalls(), 1);
     assert.ok(!calls.some(({ kind, key }) => kind === 'put' && /^(orders|prepayments)\//u.test(key)));
+  }));
+
+test('private card button finds one prepayment without commands and only its operator can confirm it', () =>
+  withFakeMonobank(async ({ calls, messages, mock, records, creditReceived, order, orderKey, say, click,
+    bankCalls, accountCalls, orderWrites, privateChat, operator }) => {
+    process.env.MIVA_MONOBANK_PREPAYMENT = 'check';
+    process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS = '42,99';
+    const otherActor = { id: 99, is_bot: false };
+    const otherChat = { id: 99, type: 'private' };
+    const group = { id: 99, type: 'group' };
+    const buttonData = `mono_card:${ORDER_A}`;
+    const buttons = message => message?.reply_markup?.inline_keyboard?.flat() ?? [];
+    const findButton = message => buttons(message).find(({ callback_data }) => callback_data === buttonData);
+    const findConfirm = message => buttons(message).find(({ text }) => text === 'Підтвердити цей переказ');
+    const sideKeys = () => [...records.keys()].filter(key => /^prepayments\/monobank\/v1\/(orders|credits)\//u.test(key));
+    const candidateKey = `prepayments/monobank/v1/card-candidates/${ORDER_A}-42.json`;
+    const row = { id: BANK_ID, receiptId: BANK_REF, time: creditReceived, hold: false,
+      amount: 20000, operationAmount: 20000, currencyCode: 980, counterName: order(ORDER_A).customerName };
+
+    assert.equal(findButton(await say(`/order ${ORDER_A}`)), undefined);
+    assert.equal(findConfirm(await click(buttonData)), undefined);
+    process.env.MIVA_MONOBANK_CARD_RECONCILIATION = 'enabled';
+    process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS = '42,42';
+    assert.equal(findButton(await say(`/order ${ORDER_A}`)), undefined);
+    assert.equal(findConfirm(await click(buttonData)), undefined);
+    process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS = '42,99';
+    assert.equal(findButton(await say(`/order ${ORDER_A}`))?.text, '🏦 Звірити з Monobank');
+    assert.equal(findButton(await click(`mono_open:${ORDER_A}`))?.text, '🏦 Звірити з Monobank');
+    assert.equal(findButton(await say(`/order ${ORDER_A}`, otherChat, otherActor))?.text, '🏦 Звірити з Monobank');
+    assert.equal(findButton(await say(`/order ${ORDER_A}`, group, otherActor)), undefined);
+    assert.equal(findConfirm(await click(buttonData, group, otherActor)), undefined);
+    assert.equal(findConfirm(await click(buttonData, privateChat, otherActor)), undefined);
+    assert.equal(findConfirm(await click(`${buttonData}:extra`)), undefined);
+    assert.equal(accountCalls(), 0);
+    assert.equal(bankCalls(), 0);
+
+    mock.statementRows = [{ ...row, counterName: 'Another Buyer' }];
+    assert.equal(findConfirm(await click(buttonData)), undefined);
+    mock.statementRows = [row, { ...row, id: 'another-candidate' }];
+    assert.equal(findConfirm(await click(buttonData)), undefined);
+    assert.equal(records.has(candidateKey), false);
+    assert.deepEqual(sideKeys(), []);
+
+    mock.statementRows = [row];
+    const beforeBank = bankCalls();
+    const beforeAccount = accountCalls();
+    const preview = await click(buttonData);
+    assert.match(preview.text, /200[.,]00\s*грн/u);
+    const confirmation = findConfirm(preview)?.callback_data;
+    assert.match(confirmation, /^~MIVA-MONO-TEST-A:[A-Za-z0-9_-]{22}$/u);
+    assert.equal(bankCalls(), beforeBank + 1);
+    assert.equal(accountCalls(), beforeAccount + 1);
+    assert.ok(records.has(candidateKey), 'the preview is durably scoped to this card and operator');
+    assert.deepEqual(sideKeys(), [], 'showing a possible match must not bind or reserve the credit');
+
+    const beforeConfirm = bankCalls();
+    await click(confirmation, otherChat, otherActor);
+    await click(confirmation, group, otherActor);
+    await click(confirmation.replace(ORDER_A, ORDER_B));
+    assert.deepEqual(sideKeys(), [], 'the preview cannot be used by another operator or for another card');
+    process.env.MIVA_MONOBANK_CARD_RECONCILIATION = 'disabled';
+    await click(confirmation);
+    assert.deepEqual(sideKeys(), [], 'disabling the feature also disables old confirmation buttons');
+    process.env.MIVA_MONOBANK_CARD_RECONCILIATION = 'enabled';
+
+    const bound = await click(confirmation);
+    assert.match(bound.text, /Платіж звірено й прив’язано/u);
+    assert.match(bound.text, /Чеки не створювалися/u);
+    const keys = sideKeys();
+    assert.equal(keys.length, 2);
+    await click(confirmation);
+    assert.deepEqual(sideKeys(), keys, 'replaying the callback cannot claim the credit twice');
+    const reopened = await say(`/order ${ORDER_A}`);
+    assert.match(reopened.text, /звірено з випискою/u);
+    assert.equal(findButton(reopened), undefined);
+    assert.equal(bankCalls(), beforeConfirm, 'confirmation, replay and card read must not query the statement again');
+    assert.equal(orderWrites(), 0, 'binding supplements rather than overwrites the original card');
+    assert.equal(JSON.parse(records.get(orderKey(ORDER_A)).data).prepaymentTransactionId, '');
+    assert.ok(!calls.some(({ kind, key }) => kind === 'put' && /(?:fiscal|receipt)/iu.test(key)));
+    for (const hidden of [BANK_ID, BANK_REF, BANK_TOKEN, SITE_BLOBS_TOKEN, BANK_ACCOUNT, FOP_IBAN]) {
+      assert.ok(!JSON.stringify(messages).includes(hidden));
+    }
   }));

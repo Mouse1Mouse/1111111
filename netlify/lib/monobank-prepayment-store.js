@@ -32,6 +32,7 @@ const orderKey = (id) => `orders/${id}.json`;
 const sideKey = (id) => `${NAMESPACE}/orders/${id}.json`;
 const creditKey = (hash) => `${NAMESPACE}/credits/${hash}.json`;
 const candidateKey = (id, actor) => `${NAMESPACE}/candidates/${id}-${actor}.json`;
+const cardCandidateKey = (id, actor) => `${NAMESPACE}/card-candidates/${id}-${actor}.json`;
 
 function timestamp(v) {
   if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(v)) return null;
@@ -58,8 +59,8 @@ function canonicalTimestamp(value) {
   return parsed !== null && parsed > 0 && new Date(parsed).toISOString() === value ? parsed : null;
 }
 
-function checkedCandidate(input) {
-  if (!plain(input)) return null;
+function checkedCandidate(input, card) {
+  if (!plain(input) || (card && Object.hasOwn(input, 'pilotStartedAt'))) return null;
   const { orderId, reviewedBy, nonce, pilotStartedAt, createdAt, expectedEtag, accountId,
     transactionId, amountKopecks, receivedAt } = input;
   const opened = canonicalTimestamp(pilotStartedAt);
@@ -67,9 +68,10 @@ function checkedCandidate(input) {
   const received = canonicalTimestamp(receivedAt);
   if (!key(orderId, ORDER) || !key(reviewedBy, CANDIDATE_ACTOR) || !key(nonce, CANDIDATE_NONCE) ||
       !key(expectedEtag, ETAG) || !key(accountId, ID) || accountId === '0' || !key(transactionId, ID) ||
-      !Number.isSafeInteger(amountKopecks) || amountKopecks <= 0 || opened === null || created === null ||
-      received === null || created < opened || received > created || received % 1000 !== 0) return null;
-  return Object.freeze({ orderId, reviewedBy, nonce, pilotStartedAt, createdAt, expectedEtag, accountId,
+      !Number.isSafeInteger(amountKopecks) || amountKopecks <= 0 || created === null ||
+      (!card && (opened === null || created < opened)) ||
+      received === null || received > created || received % 1000 !== 0) return null;
+  return Object.freeze({ orderId, reviewedBy, nonce, ...(card ? {} : { pilotStartedAt }), createdAt, expectedEtag, accountId,
     transactionId, amountKopecks, receivedAt });
 }
 
@@ -291,6 +293,47 @@ export function createMonobankPrepaymentStore({ fetchImpl = globalThis.fetch, st
         digest(checkedEvidence(updated.monobankPrepaymentEvidence, e.orderId)) !== digest(e)) throw invalid();
     return updated;
   }
+  async function saveCandidate(input, card) {
+    try {
+      const candidate = checkedCandidate(input, card);
+      if (!candidate) return simple('candidate_unavailable');
+      const { orderId, reviewedBy, createdAt } = candidate;
+      const path = (card ? cardCandidateKey : candidateKey)(orderId, reviewedBy);
+      const io = scope();
+      const current = await io.get(path);
+      if (current) {
+        const previous = checkedCandidate(current.data, card);
+        // A delayed lookup cannot displace a newer preview, and a malformed
+        // slot is never silently overwritten or used for confirmation.
+        if (!previous || !matchingClaim(current.data, previous) || previous.orderId !== orderId ||
+            previous.reviewedBy !== reviewedBy || canonicalTimestamp(previous.createdAt) >= canonicalTimestamp(createdAt)) {
+          return simple('candidate_unavailable');
+        }
+      }
+      const written = await io.put(path, candidate, current ? { onlyIfMatch: current.etag } : { onlyIfNew: true });
+      return simple(written ? 'saved' : 'candidate_unavailable');
+    } catch { return simple('store_unverified'); }
+  }
+  async function readCandidate(input, card) {
+    try {
+      if (!plain(input) || (card && Object.hasOwn(input, 'pilotStartedAt'))) return simple('candidate_unavailable');
+      const { orderId, reviewedBy, nonce, pilotStartedAt, now } = input;
+      const opened = canonicalTimestamp(pilotStartedAt);
+      const currentTime = canonicalTimestamp(now);
+      if (!key(orderId, ORDER) || !key(reviewedBy, CANDIDATE_ACTOR) || !key(nonce, CANDIDATE_NONCE) ||
+          currentTime === null || (!card && (opened === null || currentTime < opened))) {
+        return simple('candidate_unavailable');
+      }
+      const found = await scope().get((card ? cardCandidateKey : candidateKey)(orderId, reviewedBy));
+      const candidate = checkedCandidate(found?.data, card);
+      if (!candidate || !matchingClaim(found.data, candidate) || candidate.orderId !== orderId ||
+          candidate.reviewedBy !== reviewedBy || candidate.nonce !== nonce ||
+          (!card && candidate.pilotStartedAt !== pilotStartedAt)) return simple('candidate_unavailable');
+      const age = currentTime - canonicalTimestamp(candidate.createdAt);
+      return age >= 0 && age < MONOBANK_CANDIDATE_TTL_MS
+        ? Object.freeze({ kind: 'candidate', candidate }) : simple('candidate_unavailable');
+    } catch { return simple('store_unverified'); }
+  }
   return Object.freeze({
     async readOrder(id) {
       try {
@@ -301,46 +344,10 @@ export function createMonobankPrepaymentStore({ fetchImpl = globalThis.fetch, st
         return Object.freeze({ kind: 'found', order: found.data, etag: found.etag });
       } catch { return simple('store_unverified'); }
     },
-    async saveMonobankCandidate(input) {
-      try {
-        const candidate = checkedCandidate(input);
-        if (!candidate) return simple('candidate_unavailable');
-        const { orderId, reviewedBy, createdAt } = candidate;
-        const path = candidateKey(orderId, reviewedBy);
-        const io = scope();
-        const current = await io.get(path);
-        if (current) {
-          const previous = checkedCandidate(current.data);
-          // A delayed lookup cannot displace a newer preview, and a malformed
-          // slot is never silently overwritten or used for confirmation.
-          if (!previous || !matchingClaim(current.data, previous) || previous.orderId !== orderId ||
-              previous.reviewedBy !== reviewedBy || canonicalTimestamp(previous.createdAt) >= canonicalTimestamp(createdAt)) {
-            return simple('candidate_unavailable');
-          }
-        }
-        const written = await io.put(path, candidate, current ? { onlyIfMatch: current.etag } : { onlyIfNew: true });
-        return simple(written ? 'saved' : 'candidate_unavailable');
-      } catch { return simple('store_unverified'); }
-    },
-    async readMonobankCandidate(input) {
-      try {
-        if (!plain(input)) return simple('candidate_unavailable');
-        const { orderId, reviewedBy, nonce, pilotStartedAt, now } = input;
-        const opened = canonicalTimestamp(pilotStartedAt);
-        const currentTime = canonicalTimestamp(now);
-        if (!key(orderId, ORDER) || !key(reviewedBy, CANDIDATE_ACTOR) || !key(nonce, CANDIDATE_NONCE) ||
-            opened === null || currentTime === null || currentTime < opened) return simple('candidate_unavailable');
-        const found = await scope().get(candidateKey(orderId, reviewedBy));
-        const candidate = checkedCandidate(found?.data);
-        if (!candidate || !matchingClaim(found.data, candidate) || candidate.orderId !== orderId ||
-            candidate.reviewedBy !== reviewedBy || candidate.nonce !== nonce || candidate.pilotStartedAt !== pilotStartedAt) {
-          return simple('candidate_unavailable');
-        }
-        const age = currentTime - canonicalTimestamp(candidate.createdAt);
-        return age >= 0 && age < MONOBANK_CANDIDATE_TTL_MS
-          ? Object.freeze({ kind: 'candidate', candidate }) : simple('candidate_unavailable');
-      } catch { return simple('store_unverified'); }
-    },
+    saveMonobankCandidate: input => saveCandidate(input, false),
+    readMonobankCandidate: input => readCandidate(input, false),
+    saveMonobankCardCandidate: input => saveCandidate(input, true),
+    readMonobankCardCandidate: input => readCandidate(input, true),
     async bindVerifiedMonobankPrepayment(input) {
       try {
         if (!plain(input)) return simple('invalid_binding');

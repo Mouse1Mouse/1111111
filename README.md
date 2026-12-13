@@ -38,6 +38,8 @@ For diagnosing a missing candidate, `/mono_probe ORDER_ID YYYY-MM-DD HH:MM` stay
 
 Add `--dry-run` to `/mono_find ORDER_ID YYYY-MM-DD` to test the actual candidate search without creating a confirmation button, storing the result, linking a credit, or issuing a receipt.
 
+For regular operator use, add `MIVA_MONOBANK_CARD_RECONCILIATION=enabled` to the Production Functions environment while retaining `MIVA_MONOBANK_PREPAYMENT=check` and the explicit two-operator `MIVA_MONOBANK_OPERATOR_CHAT_IDS` allowlist. In those private Telegram chats, open a card from the order list and tap **Звірити з Monobank**; no date, bank reference, or command is needed. The bot reads only the configured FOP statement, with a window from up to three days before card creation to at most one day after. It requires a unique posted match for the card amount and normalized payer name. Only the requesting operator can confirm within five minutes; the card revision and one-credit/one-order checks are applied at confirmation. The manual prepayment action stays available. This workflow does not issue receipts, change payment-provider settings, or read the bank on a schedule.
+
 ### CheckBox shifts and Z reports
 
 The Telegram bot has a controlled shift workflow for active CheckBox cash register `4001550296`:
