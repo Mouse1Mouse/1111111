@@ -339,6 +339,41 @@ test('proposes only a matching payer, exact posted UAH amount and Kyiv date with
   assert.ok(Object.isFrozen(result));
 });
 
+test('allows an omitted patronymic only when both name words match the bank payer exactly', async () => {
+  for (const [payerName, counterName] of [
+    ['Тестовий Мар’ян', "ТЕСТОВИЙ  Мар'ян Олегович"],
+    ['Мар’ян Тестовий', "Тестовий Мар'ян Олегович"],
+    ['Тестова Марія', 'Тестова Марія Олексіївна']
+  ]) {
+    const result = await findMonobankIbanPrepaymentCandidate({ ...candidateFixture(), payerName },
+      fromRows([candidateRow({ counterName })]));
+    assert.deepEqual(result, { transactionId: TRANSACTION, receivedAt: CANDIDATE_POSTED, amountKopecks: 20000 });
+  }
+});
+
+test('missing-patronymic lookup still rejects different names, extra words, dates and amounts', async () => {
+  const input = { ...candidateFixture(), payerName: 'Тестовий Мар’ян' };
+  for (const patch of [
+    { counterName: 'Інший Мар’ян Олегович' },
+    { counterName: 'Тестовий Марко Олегович' },
+    { counterName: 'Тестовий Мар’ян Покупець' },
+    { counterName: 'Тестовий Мар’ян Олегович Покупець' },
+    { amount: 19999, operationAmount: 19999 },
+    { time: unix('2026-11-30T22:00:00.000Z') }
+  ]) {
+    await assert.rejects(findMonobankIbanPrepaymentCandidate(input, fromRows([candidateRow(patch)])), hasCode('not_found'));
+  }
+  // When the card does have a patronymic, that part is still mandatory and exact.
+  await assert.rejects(findMonobankIbanPrepaymentCandidate(candidateFixture(),
+    fromRows([candidateRow({ counterName: 'Тестовий Мар’ян Іванович' })])), hasCode('not_found'));
+});
+
+test('an exact short name and a valid patronymic extension compete instead of choosing one', async () => {
+  const input = { ...candidateFixture(), payerName: 'Тестовий Мар’ян' };
+  const exact = candidateRow({ id: 'exact-short-name', receiptId: 'OTHER-RECEIPT', counterName: 'Тестовий Мар’ян' });
+  await assert.rejects(findMonobankIbanPrepaymentCandidate(input, fromRows([exact, candidateRow()])), hasCode('ambiguous'));
+});
+
 test('Kyiv date search respects daylight-saving days and precard/now bounds', async () => {
   const scenarios = [
     { date: '2026-03-29', created: '2026-03-30T09:00:00.000Z', now: '2026-03-30T12:00:00.000Z',

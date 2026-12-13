@@ -360,7 +360,7 @@ test('candidate preview is private, date-limited, and requires one explicit, cur
     const otherActor = { id: 99, is_bot: false };
     const otherChat = { id: 99, type: 'private' };
     const row = { id: 'candidate-bank-id', time: creditReceived, hold: false, amount: 20000,
-      operationAmount: 20000, currencyCode: 980, counterName: order(ORDER_A).customerName };
+      operationAmount: 20000, currencyCode: 980, counterName: `${order(ORDER_A).customerName} Олександрівна` };
 
     assert.match((await say(`/mono_find ${ORDER_B} ${paymentDay}`)).text, /не ввімкнено/u);
     assert.match((await say(cmd, { id: 99, type: 'group' }, otherActor)).text, /лише в приватному/u);
@@ -378,7 +378,7 @@ test('candidate preview is private, date-limited, and requires one explicit, cur
     const makePreview = async () => {
       const preview = await say(cmd);
       assert.match(preview.text, /Можливий переказ.*200\.00 грн/u);
-      assert.match(preview.text, /Ім’я платника збігається/u);
+      assert.match(preview.text, /Ім’я та прізвище платника збігаються/u);
       const button = preview.reply_markup.inline_keyboard[0][0];
       assert.equal(button.text, 'Підтвердити цей переказ');
       assert.match(button.callback_data, /^mono_pick:[A-Za-z0-9_-]{22}$/u);

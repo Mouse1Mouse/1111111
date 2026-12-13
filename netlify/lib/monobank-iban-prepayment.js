@@ -238,6 +238,20 @@ function normalizedFullPayerName(name) {
     ? normalized.toLocaleLowerCase('uk-UA') : null;
 }
 
+function matchesCandidatePayer(bankName, cardName) {
+  const payer = normalizedFullPayerName(bankName);
+  if (!payer) return false;
+  if (payer === cardName) return true;
+  const card = cardName.split(' ');
+  const bank = payer.split(' ');
+  if (card.length !== 2) return false;
+  // Only ignore a recognizable trailing patronymic if the card has just
+  // surname and given name. Never drop an arbitrary word or fuzzy-match.
+  if (bank.length !== 2 && !(bank.length === 3 &&
+      /^[\p{Script=Cyrillic}'-]+(?:івна|ївна|ович|евич|євич)$/u.test(bank[2]))) return false;
+  return (bank[0] === card[0] && bank[1] === card[1]) || (bank[0] === card[1] && bank[1] === card[0]);
+}
+
 function restrictToKyivDate({ from, to }, paymentDate) {
   if (!matches(paymentDate, /^\d{4}-\d{2}-\d{2}$/u)) fail('date_invalid');
   const dayMs = parseTime(`${paymentDate}T00:00:00.000Z`);
@@ -288,7 +302,7 @@ export async function findMonobankIbanPrepaymentCandidate(input = {}, { fetchImp
         typeof row.hold !== 'boolean' || !Number.isSafeInteger(row.amount) ||
         !Number.isSafeInteger(row.operationAmount) || !Number.isSafeInteger(row.currencyCode) ||
         (row.counterName != null && typeof row.counterName !== 'string')) fail('unavailable');
-    if (row.hold === false && matchesStatementCredit(row, credit) && normalizedFullPayerName(row.counterName) === payer) {
+    if (row.hold === false && matchesStatementCredit(row, credit) && matchesCandidatePayer(row.counterName, payer)) {
       if (match) fail('ambiguous');
       match = row;
     }

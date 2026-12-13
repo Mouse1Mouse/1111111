@@ -295,7 +295,7 @@ async function handleMonobankCandidate(bot, message, rawText, lambdaEvent) {
       dateStyle: 'short', timeStyle: 'medium' }).format(new Date(match.receivedAt));
     await bot.sendMessage(chatId, [
       `🏦 Можливий переказ для <b>${escapeHtml(id)}</b>: <b>${money(match.amountKopecks / 100)}</b>`,
-      `Зараховано: ${escapeHtml(time)} (Київ). Ім’я платника збігається з ім’ям у картці.`,
+      `Зараховано: ${escapeHtml(time)} (Київ). Ім’я та прізвище платника збігаються з карткою.`,
       'Звірте у Monobank час, платника й призначення. Підтверджуйте лише переказ за IBAN саме за це замовлення. Діє до 5 хвилин. Чек не створюється.'
     ].join('\n'), { reply_markup: { inline_keyboard: [[{
       text: 'Підтвердити цей переказ', callback_data: `mono_pick:${nonce}`
