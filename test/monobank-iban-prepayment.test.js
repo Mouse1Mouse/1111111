@@ -516,6 +516,21 @@ test('diagnostic omits field classifications for ambiguous or different-operatio
   }
 });
 
+test('diagnostic distinguishes letter encoding, Cyrillic spelling and an unrelated word without showing names', async () => {
+  const input = { ...probeFixture(), payerName: 'Тестова Інна', inspectNameFields: true };
+  for (const [counterName, kind] of [
+    ['Тестова Iнна Олександрівна', 'latin_i'],
+    ['Тестова ІНHА Олександрівна', 'mixed_script'],
+    ['Тестова Инна Олександрівна', 'language_i'],
+    ['Тестова Ганна Олександрівна', 'unknown']
+  ]) {
+    const report = await diagnoseMonobankIbanPrepaymentCandidate(input, fromRows([candidateRow({ counterName })]));
+    assert.deepEqual(report.counterpartyDifference, { exactWord: 1, kind });
+    assert.equal(report.nearTimeWithMatchingName, 0);
+    assert.ok(!JSON.stringify(report).includes(counterName));
+  }
+});
+
 test('diagnostic rejects invalid scope or strictly invalid date and minute before requesting statements', async () => {
   const input = probeFixture();
   let attempts = 0;

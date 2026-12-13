@@ -305,6 +305,49 @@ function diagnosticNameField(value, cardName) {
   return terms.has(first) || terms.has(second) ? 'one_word' : 'no_words';
 }
 
+// Do not return name fragments or send raw financial data to Telegram. These
+// transformations are for diagnosing mismatches; they grant no name match.
+function diagnosticCounterNameDifference(value, cardName) {
+  if (typeof value !== 'string' || value.length > 200) return null;
+  const [first, second, ...rest] = cardName.split(' ');
+  if (rest.length || first === second) return null;
+  const words = value.normalize('NFC').replace(/[‘’ʼ`]/gu, "'").replace(/[‐‑‒–—−]/gu, '-')
+    .match(/\p{L}[\p{L}\p{M}]*(?:['-]\p{L}[\p{L}\p{M}]*)*/gu) ?? [];
+  const lower = word => word.toLocaleLowerCase('uk-UA');
+  const formatted = words.map(lower);
+  const exactFirst = formatted.includes(first);
+  const exactSecond = formatted.includes(second);
+  if (exactFirst === exactSecond) return null;
+  const spelling = exactFirst ? second : first;
+  const latinI = word => /\p{Script=Cyrillic}/u.test(word) ? lower(word.replace(/[Ii]/g, 'І')) : lower(word);
+  const letterLike = new Map(Object.entries({
+    A: 'А', a: 'а', B: 'В', C: 'С', c: 'с', E: 'Е', e: 'е', H: 'Н', I: 'І', i: 'і',
+    K: 'К', k: 'к', M: 'М', O: 'О', o: 'о', P: 'Р', p: 'р', T: 'Т', X: 'Х', x: 'х', Y: 'У', y: 'у'
+  }));
+  const lookalikes = word => /\p{Script=Cyrillic}/u.test(word)
+    ? lower([...word].map(char => letterLike.get(char) || char).join('')) : lower(word);
+  const diff = (left, right) => {
+    if (left === right) return 0;
+    if (Math.abs(left.length - right.length) > 1 || Math.min(left.length, right.length) < 3) return 2;
+    if (left.length === right.length) return [...left].filter((letter, index) => letter !== right[index]).length;
+    const [long, short] = left.length > right.length ? [left, right] : [right, left];
+    return [...long].some((_, index) => long.slice(0, index) + long.slice(index + 1) === short) ? 1 : 2;
+  };
+  const languageI = word => lower(word).replace(/[іи]/gu, 'і');
+  let kind;
+  if (words.some(word => latinI(word) === spelling)) kind = 'latin_i';
+  else if (words.some(word => lookalikes(word) === spelling)) kind = 'mixed_script';
+  else if (words.some(word => languageI(word) === languageI(spelling))) kind = 'language_i';
+  else if ([...spelling].length >= 3 && formatted.includes([...spelling][0])) kind = 'initial';
+  else if (formatted.some(word => diff(word, spelling) === 1)) kind = 'single_edit';
+  else if (formatted.some(word => {
+    if (word.length !== spelling.length || word.length < 4) return false;
+    return [...word].some((_, i) => word.slice(0, i) + (word[i + 1] ?? '') + word[i] + word.slice(i + 2) === spelling);
+  })) kind = 'adjacent_swap';
+  else kind = 'unknown';
+  return Object.freeze({ exactWord: exactFirst ? 1 : 2, kind });
+}
+
 /** Staff-only caller: diagnose the already scoped order/day, never return individual rows or attest another payment. */
 export async function diagnoseMonobankIbanPrepaymentCandidate(input = {}, { fetchImpl = globalThis.fetch } = {}) {
   if (!record(input)) fail('order_ineligible');
@@ -343,6 +386,9 @@ export async function diagnoseMonobankIbanPrepaymentCandidate(input = {}, { fetc
     });
     summary.counterpartyOrganization = typeof minuteRow.counterName === 'string' &&
       /(?:^|[^\p{L}\p{N}])(?:ат|пат|приватне акціонерне товариство|акціонерне товариство|тов|товариство з обмеженою відповідальністю|прат|банк|monobank)(?=$|[^\p{L}\p{N}])/iu.test(minuteRow.counterName);
+    if (summary.nameFields.counterName === 'one_word') {
+      summary.counterpartyDifference = diagnosticCounterNameDifference(minuteRow.counterName, payer);
+    }
   }
   return Object.freeze(summary);
 }

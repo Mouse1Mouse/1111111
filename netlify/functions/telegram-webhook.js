@@ -245,6 +245,15 @@ const MONO_PROBE_FIELD_STATUS = new Map([
   ['no_words', 'не містить слів з імені картки'],
   ['unreadable', 'не вдалося порівняти']
 ]);
+const MONO_PROBE_NAME_DIFFERENCE = new Map([
+  ['latin_i', 'латинська I/i замість кириличної І/і'],
+  ['mixed_script', 'схожий символ іншого алфавіту'],
+  ['language_i', 'різниця між кириличними І/і та И/и'],
+  ['initial', 'друге слово може бути ініціалом'],
+  ['single_edit', 'у другому слові є відмінність в одному символі'],
+  ['adjacent_swap', 'у другому слові переставлені два сусідні символи'],
+  ['unknown', 'причину не розпізнано']
+]);
 
 async function handleMonobankProbe(bot, message, rawText, lambdaEvent) {
   const chatId = String(message.chat.id);
@@ -297,7 +306,10 @@ async function handleMonobankProbe(bot, message, rawText, lambdaEvent) {
       `З них з іменем платника в API: ${report.nearTimeWithName}; з ім’ям як у картці: ${report.nearTimeWithMatchingName}; з відповідною сумою операції: ${report.nearTimeWithMatchingOperationAmount}.`,
       ...(report.nameFields ? [
         `Поля API: counterName — ${MONO_PROBE_FIELD_STATUS.get(report.nameFields.counterName)}; description — ${MONO_PROBE_FIELD_STATUS.get(report.nameFields.description)}; comment — ${MONO_PROBE_FIELD_STATUS.get(report.nameFields.comment)}.`,
-        ...(report.counterpartyOrganization ? ['Ознака організації в counterName: так.'] : [])
+        ...(report.counterpartyOrganization ? ['Ознака організації в counterName: так.'] : []),
+        ...(report.counterpartyDifference ? [
+          `Точне слово в картці: ${report.counterpartyDifference.exactWord}; відмінність у counterName: ${MONO_PROBE_NAME_DIFFERENCE.get(report.counterpartyDifference.kind)}.`
+        ] : [])
       ] : []),
       'Платіж не прив’язували. Чеки не створювалися.'
     ].join('\n'));
