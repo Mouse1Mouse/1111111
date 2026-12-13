@@ -238,9 +238,15 @@ function normalizedFullPayerName(name) {
     ? normalized.toLocaleLowerCase('uk-UA') : null;
 }
 
-function matchesCandidatePayer(bankName, cardName) {
-  const payer = normalizedFullPayerName(bankName);
-  if (!payer) return false;
+function repairBankLatinI(word) {
+  // The statement returned a Latin I inside an otherwise Cyrillic name.
+  // Don't transliterate all-Latin words or substitute any other letters.
+  return /^[\p{Script=Cyrillic}\p{M}Ii'-]+$/u.test(word) && /\p{Script=Cyrillic}/u.test(word)
+    ? word.replace(/[Ii]/g, letter => letter === 'I' ? 'І' : 'і')
+    : word;
+}
+
+function matchesNormalizedCandidatePayer(payer, cardName) {
   if (payer === cardName) return true;
   const card = cardName.split(' ');
   const bank = payer.split(' ');
@@ -250,6 +256,15 @@ function matchesCandidatePayer(bankName, cardName) {
   if (bank.length !== 2 && !(bank.length === 3 &&
       /^[\p{Script=Cyrillic}'-]+(?:івна|ївна|ович|евич|євич)$/u.test(bank[2]))) return false;
   return (bank[0] === card[0] && bank[1] === card[1]) || (bank[0] === card[1] && bank[1] === card[0]);
+}
+
+function matchesCandidatePayer(bankName, cardName, { repairLatinI = true } = {}) {
+  const payer = normalizedFullPayerName(bankName);
+  if (!payer) return false;
+  if (matchesNormalizedCandidatePayer(payer, cardName)) return true;
+  if (!repairLatinI || !payer.includes('i')) return false;
+  const repaired = payer.split(' ').map(repairBankLatinI).join(' ');
+  return repaired !== payer && matchesNormalizedCandidatePayer(repaired, cardName);
 }
 
 function restrictToKyivDate({ from, to }, paymentDate) {
@@ -291,13 +306,13 @@ const PROBE_CLOCKS = ['Europe/Kyiv', 'Europe/Berlin'].map(timeZone => new Intl.D
 function diagnosticNameField(value, cardName) {
   if (value == null || (typeof value === 'string' && !value.trim())) return 'absent';
   if (typeof value !== 'string' || value.length > 1000) return 'unreadable';
-  if (matchesCandidatePayer(value, cardName)) return 'exact';
+  if (matchesCandidatePayer(value, cardName, { repairLatinI: false })) return 'exact';
   const text = value.normalize('NFC').replace(/[‘’ʼ`]/gu, "'")
     .replace(/[‐‑‒–—−]/gu, '-').replace(/\s+/gu, ' ').trim().toLocaleLowerCase('uk-UA');
   const undecorated = text.replace(/^(?:фоп|фізична особа-підприємець)[: ]+/u, '')
     .replace(/^[«"“](.+)[»"”]$/u, '$1')
     .replace(/(?<=\p{L})[,;]\s+(?=\p{L})/gu, ' ');
-  if (matchesCandidatePayer(undecorated, cardName)) return 'decorated';
+  if (matchesCandidatePayer(undecorated, cardName, { repairLatinI: false })) return 'decorated';
   const terms = new Set(text.match(/\p{L}[\p{L}\p{M}]*(?:['-]\p{L}[\p{L}\p{M}]*)*/gu));
   if (!terms.size) return 'unreadable';
   const [first, second] = cardName.split(' ');
@@ -319,7 +334,7 @@ function diagnosticCounterNameDifference(value, cardName) {
   const exactSecond = formatted.includes(second);
   if (exactFirst === exactSecond) return null;
   const spelling = exactFirst ? second : first;
-  const latinI = word => /\p{Script=Cyrillic}/u.test(word) ? lower(word.replace(/[Ii]/g, 'І')) : lower(word);
+  const latinI = word => lower(repairBankLatinI(word));
   const letterLike = new Map(Object.entries({
     A: 'А', a: 'а', B: 'В', C: 'С', c: 'с', E: 'Е', e: 'е', H: 'Н', I: 'І', i: 'і',
     K: 'К', k: 'к', M: 'М', O: 'О', o: 'о', P: 'Р', p: 'р', T: 'Т', X: 'Х', x: 'х', Y: 'У', y: 'у'

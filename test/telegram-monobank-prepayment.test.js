@@ -346,7 +346,7 @@ test('operator links a specific bank credit to one card; subsequent reads recove
   }));
 
 test('candidate preview is private, date-limited, and requires one explicit, current confirmation', () =>
-  withFakeMonobank(async ({ messages, mock, records, creditReceived, order, orderKey, say, click,
+  withFakeMonobank(async ({ calls, messages, mock, records, creditReceived, order, orderKey, say, click,
     bankCalls, accountCalls, orderWrites }) => {
     process.env.MIVA_MONOBANK_PREPAYMENT = 'check';
     const time = Date.now();
@@ -375,6 +375,17 @@ test('candidate preview is private, date-limited, and requires one explicit, cur
     assert.equal(records.has(previewKey), false);
 
     mock.statementRows = [row];
+    const beforeDryRun = calls.length;
+    const beforeDryRunBankCalls = bankCalls();
+    const dryRun = await say(`${cmd} --dry-run`);
+    assert.match(dryRun.text, /Тест: знайдено можливий переказ/u);
+    assert.match(dryRun.text, /Платіж не прив’язували\. Чеки не створювалися\./u);
+    assert.equal(dryRun.reply_markup, undefined);
+    assert.equal(bankCalls(), beforeDryRunBankCalls + 1);
+    assert.equal(records.has(previewKey), false);
+    assert.equal(countClaims(), 0);
+    assert.ok(!calls.slice(beforeDryRun).some(({ kind, key }) => kind === 'put' && /^(orders|prepayments)\//u.test(key)));
+
     const makePreview = async () => {
       const preview = await say(cmd);
       assert.match(preview.text, /Можливий переказ.*200\.00 грн/u);

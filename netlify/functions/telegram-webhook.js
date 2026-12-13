@@ -326,7 +326,9 @@ async function handleMonobankCandidate(bot, message, rawText, lambdaEvent) {
     await bot.sendMessage(chatId, 'Тест доступний лише в приватному чаті уповноваженого оператора.');
     return;
   }
-  const [, id, paymentDate] = rawText.match(/^\/mono_find(?:@\w+)?[ \t]+([^\s]+)[ \t]+(\d{4}-\d{2}-\d{2})$/iu) ?? [];
+  const [, id, paymentDate, dryRun] = rawText.match(
+    /^\/mono_find(?:@\w+)?[ \t]+([^\s]+)[ \t]+(\d{4}-\d{2}-\d{2})(?:[ \t]+(--dry-run))?$/iu
+  ) ?? [];
   if (!validMonobankDay(paymentDate)) {
     await bot.sendMessage(chatId, 'Використайте /mono_find НОМЕР_КАРТКИ РРРР-ММ-ДД (дата переказу за Києвом).');
     return;
@@ -374,6 +376,16 @@ async function handleMonobankCandidate(bot, message, rawText, lambdaEvent) {
       await bot.sendMessage(chatId, 'Час тестової звірки минув. Платіж не прив’язували.');
       return;
     }
+    const time = new Intl.DateTimeFormat('uk-UA', { timeZone: 'Europe/Kyiv',
+      dateStyle: 'short', timeStyle: 'medium' }).format(new Date(match.receivedAt));
+    if (dryRun) {
+      await bot.sendMessage(chatId, [
+        `🏦 Тест: знайдено можливий переказ для <b>${escapeHtml(id)}</b>: <b>${money(match.amountKopecks / 100)}</b>.`,
+        `Зараховано: ${escapeHtml(time)} (Київ). Ім’я та прізвище платника збігаються з карткою.`,
+        'Платіж не прив’язували. Чеки не створювалися.'
+      ].join('\n'));
+      return;
+    }
     const nonce = randomBytes(16).toString('base64url');
     const saved = await bindings.saveMonobankCandidate({ ...match, orderId: id, reviewedBy: chatId, nonce, pilotStartedAt,
       createdAt, expectedEtag: snapshot.etag, accountId });
@@ -381,8 +393,6 @@ async function handleMonobankCandidate(bot, message, rawText, lambdaEvent) {
       await bot.sendMessage(chatId, 'Не вдалося підготувати підтвердження. Платіж не прив’язували.');
       return;
     }
-    const time = new Intl.DateTimeFormat('uk-UA', { timeZone: 'Europe/Kyiv',
-      dateStyle: 'short', timeStyle: 'medium' }).format(new Date(match.receivedAt));
     await bot.sendMessage(chatId, [
       `🏦 Можливий переказ для <b>${escapeHtml(id)}</b>: <b>${money(match.amountKopecks / 100)}</b>`,
       `Зараховано: ${escapeHtml(time)} (Київ). Ім’я та прізвище платника збігаються з карткою.`,

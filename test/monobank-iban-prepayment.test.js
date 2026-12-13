@@ -374,6 +374,32 @@ test('an exact short name and a valid patronymic extension compete instead of ch
   await assert.rejects(findMonobankIbanPrepaymentCandidate(input, fromRows([exact, candidateRow()])), hasCode('ambiguous'));
 });
 
+test('only maps Latin I/i within an otherwise Cyrillic bank name to the matching Ukrainian letter', async () => {
+  const input = { ...candidateFixture(), payerName: 'Тестова Інна' };
+  const match = { transactionId: TRANSACTION, receivedAt: CANDIDATE_POSTED, amountKopecks: 20000 };
+  for (const counterName of [
+    'Тестова Інна Олександрівна',
+    'Тестова Iнна Олександрівна',
+    'Тестова iнна Олександрівна'
+  ]) {
+    assert.deepEqual(await findMonobankIbanPrepaymentCandidate(input, fromRows([candidateRow({ counterName })])), match);
+  }
+  for (const counterName of [
+    'Тестова Инна Олександрівна',
+    'Тестова Inna Олександрівна',
+    'Тестова Iннa Олександрівна',
+    'Тестовa Інна Олександрівна',
+    'Інша Iнна Олександрівна'
+  ]) {
+    await assert.rejects(findMonobankIbanPrepaymentCandidate(input, fromRows([candidateRow({ counterName })])),
+      hasCode('not_found'));
+  }
+  await assert.rejects(findMonobankIbanPrepaymentCandidate(input, fromRows([
+    candidateRow({ counterName: 'Тестова Iнна Олександрівна' }),
+    candidateRow({ id: 'another-exact-payer', counterName: 'Тестова Інна Олександрівна' })
+  ])), hasCode('ambiguous'));
+});
+
 test('Kyiv date search respects daylight-saving days and precard/now bounds', async () => {
   const scenarios = [
     { date: '2026-03-29', created: '2026-03-30T09:00:00.000Z', now: '2026-03-30T12:00:00.000Z',
@@ -505,6 +531,17 @@ test('diagnostic classifies fields of a unique exact-minute credit without retur
   for (const hidden of [credit.id, credit.counterName, credit.description]) assert.ok(!reported.includes(hidden));
 });
 
+test('diagnostic identifies a Latin I name difference without exposing either name', async () => {
+  const payerName = 'Тестова Інна';
+  const counterName = 'Тестова Iнна Олександрівна';
+  const result = await diagnoseMonobankIbanPrepaymentCandidate(
+    { ...probeFixture(), payerName, inspectNameFields: true }, fromRows([candidateRow({ counterName })]));
+  assert.equal(result.nameFields.counterName, 'one_word');
+  assert.deepEqual(result.counterpartyDifference, { exactWord: 1, kind: 'latin_i' });
+  assert.ok(!JSON.stringify(result).includes(counterName));
+  assert.ok(!JSON.stringify(result).includes(payerName));
+});
+
 test('diagnostic omits field classifications for ambiguous or different-operation-amount credits', async () => {
   const input = { ...probeFixture(), inspectNameFields: true };
   const wrongOperationAmount = candidateRow({ id: 'different-operation-amount', operationAmount: 19999 });
@@ -526,7 +563,7 @@ test('diagnostic distinguishes letter encoding, Cyrillic spelling and an unrelat
   ]) {
     const report = await diagnoseMonobankIbanPrepaymentCandidate(input, fromRows([candidateRow({ counterName })]));
     assert.deepEqual(report.counterpartyDifference, { exactWord: 1, kind });
-    assert.equal(report.nearTimeWithMatchingName, 0);
+    assert.equal(report.nearTimeWithMatchingName, kind === 'latin_i' ? 1 : 0);
     assert.ok(!JSON.stringify(report).includes(counterName));
   }
 });
