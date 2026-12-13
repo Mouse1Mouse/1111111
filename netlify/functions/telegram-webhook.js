@@ -108,6 +108,22 @@ function money(value) {
 const MONO_ORDER_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/u;
 const MONO_REFERENCE = /^[A-Za-z0-9+/_-][A-Za-z0-9+/_=:.\-]{0,119}$/u;
 const monobankPrepaymentEnabled = () => process.env.MIVA_MONOBANK_PREPAYMENT === 'enabled';
+const MONO_PILOT_DURATION_MS = 60 * 60 * 1000;
+
+function monobankPilotCard(id) {
+  if (process.env.MIVA_MONOBANK_PREPAYMENT !== 'check' || typeof id !== 'string' || !MONO_ORDER_ID.test(id)) return null;
+  const [pilotId, openedAt, extra] = (process.env.MIVA_MONOBANK_PILOT ?? '').split('@');
+  if (pilotId !== id || extra !== undefined || !openedAt) return null;
+  const openedMs = Date.parse(openedAt);
+  return Number.isFinite(openedMs) && openedMs > 0 && new Date(openedMs).toISOString() === openedAt ? openedMs : null;
+}
+
+function monobankPilotActive(id) {
+  const opened = monobankPilotCard(id);
+  const now = Date.now();
+  return opened !== null && opened <= now && now - opened < MONO_PILOT_DURATION_MS;
+}
+
 const monobankStatementConfigured = () => Boolean(process.env.MONOBANK_STATEMENT_TOKEN &&
   (process.env.MONOBANK_STATEMENT_FOP_IBAN || process.env.MONOBANK_STATEMENT_ACCOUNT_ID) &&
   process.env.MONOBANK_STATEMENT_TOKEN !== process.env.MONOBANK_TOKEN);
@@ -115,9 +131,11 @@ const monobankBindings = (lambdaEvent) => createMonobankPrepaymentStore({ fetchI
   uncachedEdgeURL: process.env.MIVA_MONOBANK_BLOBS_UNCACHED_URL,
   applyVerifiedCredit: applyVerifiedMonobankCredit });
 
-async function getOrder(id, lambdaEvent) {
+async function getOrder(id, lambdaEvent, { pilot = false } = {}) {
   const order = await getCanonicalOrder(id);
-  if (!monobankPrepaymentEnabled() || !MONO_ORDER_ID.test(id) || order?.id !== id || !canBindMonobankPrepayment(order)) {
+  // The scoped card can still display an existing binding after the pilot expires.
+  if ((!monobankPrepaymentEnabled() && (!pilot || monobankPilotCard(id) === null)) ||
+      !MONO_ORDER_ID.test(id) || order?.id !== id || !canBindMonobankPrepayment(order)) {
     return order;
   }
   try {
@@ -250,11 +268,12 @@ async function handleMonobankPrepayment(bot, message, rawText, lambdaEvent) {
     await bot.sendMessage(chatId, 'Звірка передоплати доступна лише в приватному чаті уповноваженого оператора.');
     return;
   }
-  if (!monobankPrepaymentEnabled() || !monobankStatementConfigured()) {
+  const [, id, reference] = rawText.match(/^\/mono(?:@\w+)?[ \t]+([^\s]+)[ \t]+([^\s]+)$/iu) ?? [];
+  const fullyEnabled = monobankPrepaymentEnabled();
+  if ((!fullyEnabled && !monobankPilotActive(id)) || !monobankStatementConfigured()) {
     await bot.sendMessage(chatId, 'Звірку виписки Monobank ще не підключено.');
     return;
   }
-  const [, id, reference] = rawText.match(/^\/mono(?:@\w+)?[ \t]+([^\s]+)[ \t]+([^\s]+)$/iu) ?? [];
   if (!id || !MONO_ORDER_ID.test(id) || !reference || !MONO_REFERENCE.test(reference)) {
     await bot.sendMessage(chatId, 'Відкрийте потрібне замовлення і натисніть «Звірити передоплату Monobank».');
     return;
@@ -279,6 +298,10 @@ async function handleMonobankPrepayment(bot, message, rawText, lambdaEvent) {
     if (existing.kind !== 'not_bound') {
       result = existing;
     } else {
+      if (!fullyEnabled && !monobankPilotActive(id)) {
+        await bot.sendMessage(chatId, 'Час тестової звірки минув. Виписку не запитували.');
+        return;
+      }
       const { order } = snapshot;
       const statementToken = process.env.MONOBANK_STATEMENT_TOKEN;
       const fopIban = process.env.MONOBANK_STATEMENT_FOP_IBAN;
@@ -291,11 +314,19 @@ async function handleMonobankPrepayment(bot, message, rawText, lambdaEvent) {
         return;
       }
       const now = new Date().toISOString();
+      if (!fullyEnabled && !monobankPilotActive(id)) {
+        await bot.sendMessage(chatId, 'Час тестової звірки минув. Виписку не запитували.');
+        return;
+      }
       const evidence = await verifyMonobankIbanPrepayment({ order, reference,
         statementAccountId: accountId, statementToken, now,
         operatorAttestation: { orderId: id, accountId, reference, amountKopecks: exactKopecks(order.prepaymentAmount),
           source: 'monobank_iban', confirmed: true, confirmedBy: String(message.from.id), confirmedAt: now }
       }, { fetchImpl: globalThis.fetch });
+      if (!fullyEnabled && !monobankPilotActive(id)) {
+        await bot.sendMessage(chatId, 'Час тестової звірки минув. Платіж не прив’язували.');
+        return;
+      }
       result = await bindings.bindVerifiedMonobankPrepayment({ orderId: id, expectedEtag: snapshot.etag, evidence });
     }
   } catch (error) {
@@ -1405,8 +1436,8 @@ function extractOrderId(text) {
   return normalized.toUpperCase();
 }
 
-async function showOrder(bot, chatId, id, lambdaEvent) {
-  const order = await getOrder(id, lambdaEvent);
+async function showOrder(bot, chatId, id, lambdaEvent, options) {
+  const order = await getOrder(id, lambdaEvent, options);
   if (!order) {
     await bot.sendMessage(chatId, `Замовлення <b>${escapeHtml(cleanText(id, 40))}</b> не знайдено.`);
     return;
@@ -1464,7 +1495,7 @@ async function handleMessage(bot, message, lambdaEvent) {
     return;
   }
   if (/^\/order(?:@\w+)?[ _]+/i.test(text)) {
-    await showOrder(bot, chatId, extractOrderId(text), lambdaEvent);
+    await showOrder(bot, chatId, extractOrderId(text), lambdaEvent, { pilot: isPrivateBankOperator(message) });
     return;
   }
 

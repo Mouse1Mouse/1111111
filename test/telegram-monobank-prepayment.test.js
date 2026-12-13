@@ -21,6 +21,7 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     MIVA_MONOBANK_OPERATOR_CHAT_ID: undefined, MIVA_MONOBANK_OPERATOR_CHAT_IDS: undefined,
     TELEGRAM_BOT_TOKEN: 'synthetic-bot-token',
     TELEGRAM_WEBHOOK_SECRET: 'synthetic-webhook-secret', MIVA_MONOBANK_PREPAYMENT: 'enabled',
+    MIVA_MONOBANK_PILOT: undefined,
     MONOBANK_STATEMENT_TOKEN: BANK_TOKEN, MONOBANK_STATEMENT_ACCOUNT_ID: undefined,
     MONOBANK_STATEMENT_FOP_IBAN: FOP_IBAN_FINGERPRINT,
     MONOBANK_TOKEN: 'synthetic-merchant-token', MIVA_MONOBANK_BLOBS_UNCACHED_URL: undefined,
@@ -44,6 +45,7 @@ test('operator links a specific bank credit to one card; subsequent reads recove
   let version = 0;
   let updateId = 100;
   let bankAmount = 20000;
+  let onStatement = () => {};
   const privateChat = { id: 42, type: 'private' };
   const operator = { id: 42, is_bot: false };
   const evt = (payload) => ({ httpMethod: 'POST', headers: {
@@ -108,6 +110,7 @@ test('operator links a specific bank credit to one card; subsequent reads recove
       assert.match(url.pathname, /^\/personal\/statement\/synthetic%2Faccount%3D\/\d+\/\d+$/u);
       assert.equal(Number(url.pathname.split('/').at(-2)), cardCreated - 3 * 24 * 60 * 60);
       calls.push({ kind: 'bank' });
+      onStatement();
       return Response.json([{ id: BANK_ID, receiptId: BANK_REF, time: creditReceived, hold: false,
         amount: bankAmount, operationAmount: bankAmount, currencyCode: 980, counterName: 'synthetic private bank detail' }]);
     }
@@ -248,6 +251,30 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     assert.equal([...records.keys()].filter((key) => key.startsWith('prepayments/')).length, 0);
     bankAmount = 20000;
 
+    // Keep diagnostic mode and permit only the selected real-test card for one hour.
+    process.env.MIVA_MONOBANK_PREPAYMENT = 'check';
+    const activePilot = `${ORDER_A}@${new Date(Date.now() - 1000).toISOString()}`;
+    const expiredPilot = `${ORDER_A}@${new Date(Date.now() - 60 * 60 * 1000 - 1000).toISOString()}`;
+    const beforePilotAccounts = accountCalls();
+    const beforePilotStatements = bankCalls();
+    for (const invalid of ['', `${ORDER_A}@tomorrow`, `${activePilot}@extra`, expiredPilot,
+      `${ORDER_A}@${new Date(Date.now() + 60 * 1000).toISOString()}`]) {
+      process.env.MIVA_MONOBANK_PILOT = invalid;
+      assert.match((await say(`/mono ${ORDER_A} ${BANK_REF}`)).text, /ще не підключено/u);
+    }
+    process.env.MIVA_MONOBANK_PILOT = activePilot;
+    assert.match((await say(`/mono ${ORDER_B} ${BANK_REF}`)).text, /ще не підключено/u);
+    assert.match((await say(`/mono ${ORDER_A} ${BANK_REF}`, { id: 99, type: 'group' })).text, /лише в приватному/u);
+    assert.equal(accountCalls(), beforePilotAccounts);
+    assert.equal(bankCalls(), beforePilotStatements);
+
+    onStatement = () => { process.env.MIVA_MONOBANK_PILOT = expiredPilot; };
+    assert.match((await say(`/mono ${ORDER_A} ${BANK_REF}`)).text, /Час тестової звірки минув\. Платіж не прив’язували/u);
+    assert.equal([...records.keys()].filter((key) => key.startsWith('prepayments/')).length, 0);
+    onStatement = () => {};
+    calls.length = 0;
+    process.env.MIVA_MONOBANK_PILOT = activePilot;
+
     const bound = await say(`/mono ${ORDER_A} ${BANK_REF}`);
     assert.match(bound.text, /Платіж звірено й прив’язано/u);
     assert.match(bound.text, /Чеки не створювалися/u);
@@ -256,10 +283,14 @@ test('operator links a specific bank credit to one card; subsequent reads recove
     assert.equal(JSON.parse(records.get(orderKey(ORDER_A)).data).prepaymentTransactionId, '');
     let payments = bankCalls();
     assert.match((await say(`/mono ${ORDER_A} unknown-reference`)).text, /Новий номер не перевіряли/u);
+    process.env.MIVA_MONOBANK_PILOT = expiredPilot;
     assert.match((await say(`/order ${ORDER_A}`)).text, /звірено з випискою/u);
+    assert.doesNotMatch((await say(`/order ${ORDER_A}`, { id: 99, type: 'group' })).text, /звірено з випискою/u);
+    assert.match((await say(`/mono ${ORDER_A} ${BANK_REF}`)).text, /ще не підключено/u);
     assert.equal(bankCalls(), payments);
-    assert.equal(accountCalls(), 3);
+    assert.equal(accountCalls(), 1);
 
+    process.env.MIVA_MONOBANK_PREPAYMENT = 'enabled';
     assert.match((await say(`/mono ${ORDER_B} ${BANK_ID}`)).text, /уже використано/u);
     assert.equal(bankCalls(), ++payments);
     assert.doesNotMatch((await say(`/order ${ORDER_B}`)).text, /звірено з випискою/u);
