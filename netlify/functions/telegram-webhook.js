@@ -44,6 +44,7 @@ import {
   checkboxReadinessPreviewEnabled,
   formatCheckboxReadinessPreview
 } from '../lib/checkbox-readiness-preview.js';
+import { buildNewCheckboxDeliveryPreview, formatNewCheckboxDeliveryPreview } from '../lib/checkbox-delivery-preview.js';
 import {
   confirmFiscalReceiptCatalog,
   formatFiscalReceiptDraftHtml,
@@ -2549,6 +2550,15 @@ async function handleCallback(bot, callback, lambdaEvent) {
         novaPoshtaEstimatedDeliveryDate: waybill.estimatedDeliveryDate,
         novaPoshtaCreatedAt: new Date().toISOString()
       };
+      // Only a freshly returned payment-controlled TTN can enter this stage.
+      // Keep local preparation separate from a real Checkbox Delivery link.
+      let deliveryPreview = null;
+      try {
+        deliveryPreview = buildNewCheckboxDeliveryPreview({ previousOrder: order, order: updated, shipment, waybill });
+      } catch {
+        // A preview can never block saving a waybill that has already been created.
+      }
+      if (deliveryPreview) updated.checkboxDeliveryPreview = deliveryPreview;
       await saveOrder(updated);
       await completeAction('create-ttn', id, { ttn: waybill.ttn, ref: waybill.ref });
       await clearSession(chatId);
@@ -2557,6 +2567,10 @@ async function handleCallback(bot, callback, lambdaEvent) {
         `Вартість доставки за розрахунком Нової пошти: <b>${money(waybill.deliveryCost)}</b>`,
         waybill.estimatedDeliveryDate ? `Орієнтовна доставка: <b>${escapeHtml(waybill.estimatedDeliveryDate)}</b>` : '',
         'Натисніть кнопку етикетки нижче, щоб отримати PDF зі штрихкодом.',
+        '',
+        deliveryPreview ? formatNewCheckboxDeliveryPreview(deliveryPreview) : Number(updated.codAmount) > 0
+          ? '⚠️ Checkbox Delivery: картку та післяплату не вдалося надійно звірити. У Checkbox нічого не надсилали.'
+          : '',
         '',
         formatOrderHtml(updated)
       ].filter(Boolean).join('\n'), { reply_markup: buttons(updated) });
