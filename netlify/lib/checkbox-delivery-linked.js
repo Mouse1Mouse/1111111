@@ -1,0 +1,224 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { buildNewCheckboxDeliveryPreview } from './checkbox-delivery-preview.js';
+import { exactKopecks } from './exact-kopecks.js';
+import { ORDER_STATUSES, markPrepaymentReceived } from './order-core.js';
+import {
+  buildCheckboxLinkedDeliveryPlan, createCheckboxAdvanceReceipt, createCheckboxLinkedDeliveryProject,
+  readCheckboxAdvanceReceipt
+} from './checkbox-delivery-linked-client.js';
+import { checkboxDeliveryAdvanceId, createCheckboxDeliveryLinkedAttemptStore } from './checkbox-delivery-linked-attempt.js';
+
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
+const RELATION = /^[A-Za-z0-9][A-Za-z0-9._:/+=-]{0,119}$/u;
+const TTN = /^\d{14}$/u;
+const ORDER_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/u;
+const SHA256 = /^[a-f0-9]{64}$/u;
+const safe = kind => ({ kind });
+const operatorStatuses = new Set([ORDER_STATUSES.READY_TO_SHIP, ORDER_STATUSES.AWAITING_PREPAYMENT]);
+
+function dateMs(value) {
+  const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 && new Date(parsed).toISOString() === value ? parsed : null;
+}
+
+function rollout(env, now) {
+  const start = env.MIVA_CHECKBOX_LINKED_START_AT;
+  const ms = dateMs(start);
+  if (ms === null || ms > now) return null;
+  const cashRegisterId = env.MIVA_CHECKBOX_DELIVERY_CASH_REGISTER_ID?.trim().toLowerCase();
+  const cashierPin = env.CHECKBOX_CASHIER_PIN?.trim();
+  const licenseKey = env.CHECKBOX_LICENSE_KEY?.trim();
+  const tax = env.MIVA_CHECKBOX_DELIVERY_TAX_CODE?.trim();
+  if (!UUID.test(cashRegisterId ?? '') || !/^\d{4,12}$/u.test(cashierPin ?? '') ||
+      !/^[A-Za-z0-9_.=+:/-]{8,180}$/u.test(licenseKey ?? '') || !/^\d{1,2}$/u.test(tax ?? '')) return null;
+  return { start, ms, config: { cashRegisterId, cashierPin, licenseKey, taxCode: Number(tax) }, taxCode: Number(tax) };
+}
+
+function hasReceiptOrSettlement(order) {
+  return !order || order.closedAt || order.cancelledAt || order.fiscalReceipt || order.receiptNumber ||
+    order.receiptCreatedAt || order.checkboxDelivery || order.prepaymentReceipt || order.prepaymentReceiptId ||
+    order.prePaymentRelationId || order.pre_payment_relation_id || order.novaPayReceivedAt ||
+    order.novaPaySettledAt || order.novaPayTransactionId;
+}
+
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+function amounts(order) {
+  const totalKopecks = exactKopecks(order?.totalAmount);
+  const prepaymentKopecks = exactKopecks(order?.prepaymentAmount);
+  const codKopecks = exactKopecks(order?.codAmount);
+  return prepaymentKopecks > 0 && codKopecks > 0 && totalKopecks === prepaymentKopecks + codKopecks
+    ? { totalKopecks, prepaymentKopecks, codKopecks } : null;
+}
+
+// Enabled only for cards CREATED after the rollout. A fresh waybill alone is
+// not enough to bring an existing card into the new fiscal workflow.
+export function eligibleLinkedCheckout(order, { env = process.env, now = Date.now() } = {}) {
+  const selected = rollout(env, now);
+  if (!selected || !order || order.ttn || order.checkboxDeliveryIntent || order.checkboxDeliveryPreview ||
+      order.source !== 'instagram' || order.prepaymentSource !== 'monobank_iban' ||
+      !ORDER_ID.test(order.id ?? '') || !operatorStatuses.has(order.status) || hasReceiptOrSettlement(order)) return false;
+  const created = dateMs(order.createdAt);
+  return created !== null && created >= selected.ms && created <= now && amounts(order) !== null;
+}
+
+// This exact stamp travels in the saved Telegram preview, never in the callback
+// data or in inferred text from a stale/edited Telegram message.
+export function linkedCheckoutPreview(order, shipment, options = {}) {
+  if (!eligibleLinkedCheckout(order, options)) return null;
+  const sums = amounts(order);
+  const senderPhone = String(shipment?.sender?.phone ?? '').replace(/^\+/u, '');
+  if (shipment?.orderId !== order.id || exactKopecks(shipment.totalAmount) !== sums.totalKopecks ||
+      exactKopecks(shipment.codAmount) !== sums.codKopecks || !/^380\d{9}$/u.test(senderPhone)) return null;
+  const start = (options.env ?? process.env).MIVA_CHECKBOX_LINKED_START_AT;
+  return { ...sums, senderPhone, start, orderHash: hash([order.id, order.createdAt, order.phone, order.email,
+    order.itemsSummary, sums, senderPhone, start]) };
+}
+
+export function acceptLinkedCheckoutAdvance(order, shipment, { operatorAuthorized, ...options } = {}) {
+  if (operatorAuthorized !== true || !shipment?.linkedCheckout) return null;
+  const expected = linkedCheckoutPreview(order, shipment, options);
+  const shown = shipment.linkedCheckout;
+  if (!expected || expected.orderHash !== shown.orderHash || expected.start !== shown.start ||
+      expected.prepaymentKopecks !== shown.prepaymentKopecks || expected.codKopecks !== shown.codKopecks ||
+      expected.totalKopecks !== shown.totalKopecks || expected.senderPhone !== shown.senderPhone ||
+      (order.prepaymentReceivedAmount != null && exactKopecks(order.prepaymentReceivedAmount) !== expected.prepaymentKopecks)) return null;
+  // The operator sees and confirms the amount on this same TTN button.
+  // This is a manual attestation, not a bank verification or a transaction ID.
+  const acceptedOrder = order.prepaymentReceivedAt ? order
+    : markPrepaymentReceived(order, expected.prepaymentKopecks / 100, new Date(options.now ?? Date.now()).toISOString());
+  return { order: acceptedOrder, preview: expected };
+}
+
+export function holdsLinkedCheckboxReceipt(order) {
+  const m = order?.checkboxDeliveryIntent;
+  const start = dateMs(m?.start), time = dateMs(m?.preparedAt), created = dateMs(order?.createdAt);
+  return Boolean(m?.version === 2 && m.state === 'linked_hold' && order.id === m.orderId && order.ttn === m.ttn &&
+    TTN.test(m.ttn ?? '') && UUID.test(m.cashRegisterId ?? '') && SHA256.test(m.payloadHash ?? '') &&
+    m.preparedAt === order.novaPoshtaCreatedAt && start !== null && time !== null && created !== null &&
+    start <= created && created <= time && /^380\d{9}$/u.test(m.senderPhone ?? ''));
+}
+
+function checkoutPlan(order, senderPhone, taxCode) {
+  if (hasReceiptOrSettlement(order) || order.status !== ORDER_STATUSES.AWAITING_NOVAPAY || !order.prepaymentReceivedAt) return null;
+  return buildCheckboxLinkedDeliveryPlan({ order, taxCode, senderPhone,
+    receiptId: checkboxDeliveryAdvanceId(order.ttn), deliveryChannel: 'none' });
+}
+
+export function planLinkedCheckout({ accepted, order, shipment, waybill }, { env = process.env, now = Date.now() } = {}) {
+  const selected = rollout(env, now);
+  if (!accepted || !selected || accepted.preview.start !== selected.start) return safe('not_selected');
+  const preview = buildNewCheckboxDeliveryPreview({ previousOrder: accepted.order, order, shipment, waybill });
+  if (!preview || preview.blockers.some(blocker => !['prepayment_link_required', 'delivery_contact_missing'].includes(blocker))) {
+    return safe('not_eligible');
+  }
+  const senderPhone = accepted.preview.senderPhone;
+  const plan = checkoutPlan(order, senderPhone, selected.taxCode);
+  if (!plan) return safe('not_eligible');
+  return { kind: 'prepared', intent: { version: 2, state: 'linked_hold', orderId: order.id, ttn: order.ttn,
+    preparedAt: preview.preparedAt, start: selected.start, cashRegisterId: selected.config.cashRegisterId,
+    senderPhone, payloadHash: hash(plan) } };
+}
+
+// The carrier and hold must already be saved. All uncertain fiscal operations
+// remain reserved. Even an expired rollout never clears a hold or retries a POST.
+export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent }, {
+  env = process.env, now = Date.now, store,
+  sendAdvance = createCheckboxAdvanceReceipt, readAdvance = readCheckboxAdvanceReceipt,
+  sendProject = createCheckboxLinkedDeliveryProject
+} = {}) {
+  if (prepared?.kind !== 'prepared' || typeof readOrder !== 'function') return safe('not_selected');
+  const { intent } = prepared;
+  const selected = rollout(env, now());
+  if (!selected || intent.start !== selected.start || intent.cashRegisterId !== selected.config.cashRegisterId) return safe('not_configured');
+  const matchesGate = () => {
+    const active = rollout(env, now());
+    return active?.start === selected.start && active.taxCode === selected.taxCode &&
+      active.config.cashRegisterId === selected.config.cashRegisterId &&
+      active.config.licenseKey === selected.config.licenseKey && active.config.cashierPin === selected.config.cashierPin;
+  };
+  const loadPlan = async () => {
+    if (!matchesGate()) return null;
+    const order = await readOrder(intent.orderId);
+    if (!holdsLinkedCheckboxReceipt(order) || hash(order.checkboxDeliveryIntent) !== hash(intent)) return null;
+    const plan = checkoutPlan(order, intent.senderPhone, selected.taxCode);
+    return plan && hash(plan) === intent.payloadHash ? plan : null;
+  };
+  let plan;
+  try { plan = await loadPlan(); } catch { return safe('order_unverified'); }
+  if (!plan) return safe('order_unverified');
+
+  const journal = store ?? createCheckboxDeliveryLinkedAttemptStore({ lambdaEvent });
+  const iso = () => new Date(now()).toISOString();
+  const owner = { ttn: intent.ttn, orderId: intent.orderId, attemptId: randomUUID() };
+  let step;
+  try { step = await journal.claimAdvance({ ...owner, startedAt: iso() }); }
+  catch { return safe('claim_unverified'); }
+  if (step?.kind !== 'claimed' || !step.etag) return safe(step?.kind === 'already_claimed' ? 'already_claimed' : 'claim_unverified');
+  const beforeCreate = async () => {
+    try { return Boolean(await loadPlan()) && matchesGate(); } catch { return false; }
+  };
+  const base = { plan, config: selected.config, beforeCreate, timeoutMs: 5500 };
+
+  let advance;
+  try { advance = await sendAdvance(base); } catch { return safe('advance_unknown'); }
+  if (['not_configured', 'invalid_project', 'invalid_plan', 'register_unverified', 'auth_failed', 'shift_unverified', 'tax_unverified', 'not_sent'].includes(advance?.kind)) {
+    return safe(advance.kind);
+  }
+  if (advance?.kind === 'advance_pending' && advance.receiptId === plan.receiptId) {
+    try { step = await journal.markAdvanceProcessing({ ...owner, etag: step.etag, receiptId: advance.receiptId, observedAt: iso() }); }
+    catch { return safe('advance_unknown'); }
+    if (step?.kind !== 'advance_processing' || !step.etag) return safe('advance_unknown');
+    // Bounded follow-up reads in the interactive handler. Never re-send an
+    // advance, even if the status still has not arrived.
+    try { advance = await readAdvance({ ...base, waitForPending: true }); } catch { return safe('advance_pending'); }
+    if (advance?.kind !== 'advance_confirmed') return safe('advance_pending');
+  }
+  if (advance?.kind !== 'advance_confirmed' || advance.receiptId !== plan.receiptId || !RELATION.test(advance.relationId ?? '')) return safe('advance_unknown');
+  try { step = await journal.confirmAdvance({ ...owner, etag: step.etag,
+    receiptId: advance.receiptId, relationId: advance.relationId, confirmedAt: iso() }); }
+  catch { return safe('advance_confirmed_project_not_sent'); }
+  if (step?.kind !== 'advance_done' || !step.etag) return safe('advance_confirmed_project_not_sent');
+
+  try { if (!await loadPlan()) return safe('advance_confirmed_project_not_sent'); }
+  catch { return safe('advance_confirmed_project_not_sent'); }
+  try { step = await journal.claimProject({ ...owner, etag: step.etag, startedAt: iso() }); }
+  catch { return safe('advance_confirmed_project_not_sent'); }
+  if (step?.kind !== 'project_claimed' || !step.etag) return safe('advance_confirmed_project_not_sent');
+  let project;
+  try { project = await sendProject({ ...base, advanceProof: advance }); }
+  catch { return safe('project_unknown'); }
+  if (['not_configured', 'invalid_project', 'invalid_plan', 'register_unverified', 'auth_failed', 'chain_unverified', 'shift_unverified', 'not_sent'].includes(project?.kind)) {
+    return { kind: 'advance_confirmed_project_not_sent', reason: project.kind };
+  }
+  if (project?.kind !== 'created' || project.ttn !== owner.ttn || project.receiptId !== advance.receiptId ||
+      project.relationId !== advance.relationId || !UUID.test(project.projectId ?? '')) return safe('project_unknown');
+  try {
+    const completed = await journal.confirmProject({ ...owner, etag: step.etag, projectId: project.projectId, createdAt: iso() });
+    return safe(completed?.kind === 'created' ? 'created' : 'project_unknown');
+  } catch { return safe('project_unknown'); }
+}
+
+const MESSAGES = {
+  not_eligible: 'Дані картки не підійшли для пов’язаних чеків. Чек авансу й проєкт не створювали.',
+  not_configured: 'Касу або запуск не налаштовано. Чек авансу й проєкт не створювали.',
+  order_unverified: 'Збережена картка не збігається з підтвердженою. Чек не запитували.',
+  claim_unverified: 'Не підтверджено захист від дубля. Ця спроба чек не надсилала.',
+  already_claimed: 'Для цієї ТТН уже є спроба. Повторно чек не надсилали.',
+  invalid_project: 'Дані чека некоректні. Чек не запитували.',
+  invalid_plan: 'Дані чека некоректні. Чек не запитували.',
+  register_unverified: 'Checkbox не підтвердив потрібну робочу касу. Чек не запитували.',
+  shift_unverified: 'Checkbox не підтвердив відкриту зміну на потрібній касі. Чек не запитували.',
+  tax_unverified: 'На відкритій зміні не підтверджено налаштовану податкову ставку. Чек не запитували.',
+  auth_failed: 'Checkbox не підтвердив вхід касира. Чек не запитували.',
+  not_sent: 'Налаштування змінилися до запиту. Чек не запитували.',
+  advance_unknown: 'Статус чека авансу невідомий. Проєкт на залишок не запитували. Не повторюйте чек до перевірки в Checkbox.',
+  advance_pending: 'Checkbox ще не підтвердив фіскалізацію авансу. Проєкту на залишок поки немає. Не пробивайте аванс повторно.',
+  advance_confirmed_project_not_sent: 'Аванс фіскалізовано, але проєкт на залишок не надіслано. Не пробивайте аванс повторно.',
+  project_unknown: 'Аванс фіскалізовано, статус проєкту на залишок невідомий. Не дублюйте; звірте цю ТТН у Checkbox → Доставка.',
+  created: 'Аванс фіскалізовано. Проєкт на залишок прив’язано до ТТН. Фінальний чек — після вручення; зараз його ще не підтверджено.'
+};
+
+export function linkedCheckoutNotice(result) {
+  return MESSAGES[result?.kind] ? `🧾 <b>Checkbox Delivery:</b> ${MESSAGES[result.kind]}` : '';
+}

@@ -50,6 +50,10 @@ import {
 } from '../lib/checkbox-delivery-pilot.js';
 import { createCheckboxDeliveryAttemptStore } from '../lib/checkbox-delivery-attempt.js';
 import {
+  acceptLinkedCheckoutAdvance, eligibleLinkedCheckout, holdsLinkedCheckboxReceipt, linkedCheckoutNotice,
+  linkedCheckoutPreview, planLinkedCheckout, registerLinkedCheckout
+} from '../lib/checkbox-delivery-linked.js';
+import {
   confirmFiscalReceiptCatalog,
   formatFiscalReceiptDraftHtml,
   prepareFiscalReceiptDraft
@@ -74,7 +78,7 @@ import {
   isNovaPoshtaConfigured,
   parseSenderWarehouseSelection,
   parseShipmentPreviewOptions,
-  prepareNovaPoshtaShipment,
+  prepareNovaPoshtaShipment as prepareCarrierShipment,
   shipmentOptionsForCorrectedCity
 } from '../lib/nova-poshta.js';
 import {
@@ -670,16 +674,17 @@ async function getSessionForInput(chatId) {
 
 function orderButtons(order, { bankCard = false } = {}) {
   const rows = [];
-  if (bankCard && canSearchMonobankCard(order)) {
+  const linked = eligibleLinkedCheckout(order);
+  if (!linked && bankCard && canSearchMonobankCard(order)) {
     rows.push([{ text: '🏦 Звірити з Monobank', callback_data: `mono_card:${order.id}` }]);
-  } else if (monobankPrepaymentEnabled() && MONO_ORDER_ID.test(order.id) && canBindMonobankPrepayment(order) &&
+  } else if (!linked && monobankPrepaymentEnabled() && MONO_ORDER_ID.test(order.id) && canBindMonobankPrepayment(order) &&
       !order.monobankPrepaymentEvidence) {
     rows.push([{ text: '🏦 Звірити передоплату Monobank', callback_data: `mono_verify:${order.id}` }]);
   }
-  if (order.status === ORDER_STATUSES.AWAITING_PREPAYMENT) {
+  if (order.status === ORDER_STATUSES.AWAITING_PREPAYMENT && !linked) {
     rows.push([{ text: `✅ Позначити передоплату вручну ${money(order.prepaymentAmount)}`, callback_data: `prepaid:${order.id}` }]);
   }
-  if ([ORDER_STATUSES.READY_TO_SHIP, ORDER_STATUSES.AWAITING_NOVAPAY].includes(order.status) && !order.ttn) {
+  if ((linked || [ORDER_STATUSES.READY_TO_SHIP, ORDER_STATUSES.AWAITING_NOVAPAY].includes(order.status)) && !order.ttn) {
     if (isNovaPoshtaConfigured()) {
       rows.push([{ text: '🚚 Створити ТТН автоматично', callback_data: `np_prepare:${order.id}` }]);
     }
@@ -691,18 +696,18 @@ function orderButtons(order, { bankCard = false } = {}) {
       { text: '🏷 100×100 + опис', callback_data: `np_label:zebra:${order.id}` }
     ]);
   }
-  if (order.status === ORDER_STATUSES.AWAITING_NOVAPAY) {
+  if (order.status === ORDER_STATUSES.AWAITING_NOVAPAY && !holdsLinkedCheckboxReceipt(order)) {
     rows.push([{ text: `💰 Ручна звірка NovaPay ${money(order.codAmount)}`, callback_data: `novapay_check:${order.id}` }]);
   }
   const readinessCallback = checkboxReadinessCallback(order.id);
-  if (checkboxReadinessPreviewEnabled() && order.ttn &&
+  if (checkboxReadinessPreviewEnabled() && order.ttn && !holdsLinkedCheckboxReceipt(order) &&
       order.status === ORDER_STATUSES.AWAITING_NOVAPAY && readinessCallback) {
     rows.push([{ text: '🔎 Перевірити картку для Checkbox', callback_data: readinessCallback }]);
   }
   if (order.status === ORDER_STATUSES.READY_FOR_RECEIPT && !holdsManualCheckboxReceipt(order)) {
     rows.push([{ text: '🧾 Перевірити чернетку CheckBox', callback_data: `fiscal_preview:${order.id}` }]);
   }
-  if (holdsManualCheckboxReceipt(order)) {
+  if (holdsManualCheckboxReceipt(order) && !holdsLinkedCheckboxReceipt(order)) {
     rows.push([{ text: '🔎 Стан проєкту Checkbox Delivery', callback_data: `cb_ettn_status:${order.id}` }]);
   }
   if (!order.ttn && ![ORDER_STATUSES.CLOSED, ORDER_STATUSES.CANCELLED, ORDER_STATUSES.RECEIPT_DONE].includes(order.status)) {
@@ -877,6 +882,10 @@ function shipmentPreviewHtml(shipment) {
     `🔢 Внутрішній номер: <b>${escapeHtml(shipment.description || 'Постільна білизна')}</b>`,
     `💰 Оголошена вартість: <b>${money(shipment.totalAmount)}</b>`,
     `💵 Післяплата NovaPay: <b>${money(shipment.codAmount)}</b>`,
+    ...(shipment.linkedCheckout ? [
+      `🧾 Уже отриманий аванс: <b>${money(shipment.linkedCheckout.prepaymentKopecks / 100)}</b>`,
+      '«Створити ТТН» підтверджує, що аванс уже отримано й чек на нього ще не пробивали. Бот оформить чек і підготує проєкт на залишок.'
+    ] : []),
     `🚛 Доставку оплачує: <b>${shipment.deliveryPayer === 'Sender' ? 'MIVA' : 'клієнт'}</b>`,
     shipment.sender.cityDescription && shipment.sender.warehouseNumber
       ? `📤 Звідки: <b>${escapeHtml(shipment.sender.cityDescription)}, відділення №${escapeHtml(shipment.sender.warehouseNumber)}</b>`
@@ -912,17 +921,31 @@ function shipmentPreviewKeyboard(shipment) {
     callback_data: `np_payer:${nextPayer}:${shipment.orderId}`
   }]);
   if (shipment.weight) {
-    rows.push([{ text: '✅ Підтвердити й створити ТТН', callback_data: `np_create:${shipment.orderId}` }]);
+    const confirmation = shipment.linkedCheckout?.nonce ? `${shipment.linkedCheckout.nonce}:` : '';
+    rows.push([{ text: '✅ Підтвердити й створити ТТН', callback_data: `np_create:${confirmation}${shipment.orderId}` }]);
   }
   rows.push([{ text: '📤 Змінити відділення відправки', callback_data: `np_sender:${shipment.orderId}` }]);
   rows.push([{ text: '❌ Скасувати', callback_data: `np_cancel:${shipment.orderId}` }]);
   return { inline_keyboard: rows };
 }
 
-async function sendShipmentPreview(bot, chatId, shipment, messageId = null) {
+async function sendShipmentPreview(bot, chatId, session, messageId = null) {
+  const { shipment: preparedShipment } = session;
+  const shipment = preparedShipment.linkedCheckout ? { ...preparedShipment,
+    linkedCheckout: { ...preparedShipment.linkedCheckout, nonce: randomBytes(9).toString('base64url') }
+  } : preparedShipment;
+  // Telegram may fall back to a new message or leave an old keyboard visible.
+  // Every render has a fresh nonce, including same-message edits.
+  await saveSession(chatId, { ...session, shipment });
   return replaceOrSendMessage(bot, chatId, messageId, shipmentPreviewHtml(shipment), {
     reply_markup: shipmentPreviewKeyboard(shipment)
   });
+}
+
+async function prepareNovaPoshtaShipment(order, options) {
+  const shipment = await prepareCarrierShipment(order, options);
+  const linkedCheckout = linkedCheckoutPreview(order, shipment);
+  return linkedCheckout ? { ...shipment, linkedCheckout } : shipment;
 }
 
 const HELP_TEXT = [
@@ -1368,8 +1391,7 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent, optio
         shipment,
         updatedAt: new Date().toISOString()
       };
-      await saveSession(chatId, updatedSession);
-      await sendShipmentPreview(bot, chatId, shipment, session.previewMessageId);
+      await sendShipmentPreview(bot, chatId, updatedSession, session.previewMessageId);
     } catch (error) {
       await logBotError(chatId, 'nova_poshta', error, order, { shipmentDescription: shipment?.description });
       if (await promptForSettlementChoice(
@@ -1422,8 +1444,7 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent, optio
         previewMessageId: session.previewMessageId,
         updatedAt: new Date().toISOString()
       };
-      await saveSession(chatId, nextSession);
-      await sendShipmentPreview(bot, chatId, shipment, session.previewMessageId);
+      await sendShipmentPreview(bot, chatId, nextSession, session.previewMessageId);
     } catch (error) {
       await logBotError(chatId, 'nova_poshta', error, updated || order, { city });
       if (await promptForSettlementChoice(
@@ -1451,8 +1472,7 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent, optio
       shipment: { ...session.shipment, weight: Math.round(weight * 100) / 100 },
       updatedAt: new Date().toISOString()
     };
-    await saveSession(chatId, updatedSession);
-    await sendShipmentPreview(bot, chatId, updatedSession.shipment, session.previewMessageId);
+    await sendShipmentPreview(bot, chatId, updatedSession, session.previewMessageId);
     return;
   }
 
@@ -1469,8 +1489,7 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent, optio
       shipment: { ...session.shipment, dimensions: { length, width, height } },
       updatedAt: new Date().toISOString()
     };
-    await saveSession(chatId, updatedSession);
-    await sendShipmentPreview(bot, chatId, updatedSession.shipment, session.previewMessageId);
+    await sendShipmentPreview(bot, chatId, updatedSession, session.previewMessageId);
     return;
   }
 
@@ -1486,8 +1505,7 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent, optio
       shipment: { ...session.shipment, description },
       updatedAt: new Date().toISOString()
     };
-    await saveSession(chatId, updatedSession);
-    await sendShipmentPreview(bot, chatId, updatedSession.shipment, session.previewMessageId);
+    await sendShipmentPreview(bot, chatId, updatedSession, session.previewMessageId);
     return;
   }
 
@@ -1893,8 +1911,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
       shipment: { ...session.shipment, weight },
       updatedAt: new Date().toISOString()
     };
-    await saveSession(chatId, updatedSession);
-    await sendShipmentPreview(bot, chatId, updatedSession.shipment, callback.message?.message_id);
+    await sendShipmentPreview(bot, chatId, updatedSession, callback.message?.message_id);
     return;
   }
 
@@ -1955,8 +1972,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
       shipment: { ...session.shipment, deliveryPayer: payer },
       updatedAt: new Date().toISOString()
     };
-    await saveSession(chatId, updatedSession);
-    await sendShipmentPreview(bot, chatId, updatedSession.shipment, callback.message?.message_id);
+    await sendShipmentPreview(bot, chatId, updatedSession, callback.message?.message_id);
     return;
   }
 
@@ -2234,14 +2250,16 @@ async function handleCallback(bot, callback, lambdaEvent) {
   }
 
   if (action === 'cb_ettn_status') {
-    if (callbackParts.length !== 2 || !isPrivateBankOperator(cardOperator) || !holdsManualCheckboxReceipt(order)) return;
+    if (callbackParts.length !== 2 || !isPrivateBankOperator(cardOperator) ||
+        !holdsManualCheckboxReceipt(order) || holdsLinkedCheckboxReceipt(order)) return;
     const attempt = await createCheckboxDeliveryAttemptStore({ lambdaEvent }).read(order.ttn);
     const state = attempt.kind === 'record' && attempt.record.orderId === order.id && attempt.record.state === 'created'
       ? 'created' : attempt.kind === 'absent' ? 'claim_unverified' : 'outcome_unknown';
     await bot.sendMessage(chatId, checkboxDeliveryPilotNotice({ kind: state }));
     return;
   }
-  if (holdsManualCheckboxReceipt(order) && ['fiscal_preview', 'fiscal_confirm', 'receipt', 'ttn'].includes(action)) {
+  if ((holdsManualCheckboxReceipt(order) && ['fiscal_preview', 'fiscal_confirm', 'receipt', 'ttn'].includes(action)) ||
+      (holdsLinkedCheckboxReceipt(order) && ['novapay_check', 'novapay_confirm'].includes(action))) {
     await bot.sendMessage(chatId, '⚠️ Для цієї ТТН передбачено Checkbox Delivery. Спочатку звірте її в «Доставка», щоб не оформити другий чек.');
     return;
   }
@@ -2358,8 +2376,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
         previewMessageId: callback.message?.message_id,
         updatedAt: new Date().toISOString()
       };
-      await saveSession(chatId, updatedSession);
-      await sendShipmentPreview(bot, chatId, shipment, callback.message?.message_id);
+      await sendShipmentPreview(bot, chatId, updatedSession, callback.message?.message_id);
     } catch (error) {
       await logBotError(chatId, 'nova_poshta', error, order, { shipmentDescription: shipment?.description });
       if (await promptForSettlementChoice(
@@ -2405,7 +2422,8 @@ async function handleCallback(bot, callback, lambdaEvent) {
       await bot.sendMessage(chatId, 'API Нової пошти ще не підключено. Спочатку додайте новий ключ у Netlify.');
       return;
     }
-    if (order.status !== ORDER_STATUSES.READY_TO_SHIP || order.ttn) {
+    if ((order.status !== ORDER_STATUSES.READY_TO_SHIP &&
+        !(isPrivateBankOperator(cardOperator) && eligibleLinkedCheckout(order))) || order.ttn) {
       await bot.sendMessage(chatId, 'Для цього замовлення зараз не можна створити нову ТТН. Перевірте передоплату та наявну ТТН.');
       return;
     }
@@ -2430,8 +2448,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
         previewMessageId: callback.message?.message_id,
         updatedAt: new Date().toISOString()
       };
-      await saveSession(chatId, session);
-      await sendShipmentPreview(bot, chatId, shipment, callback.message?.message_id);
+      await sendShipmentPreview(bot, chatId, session, callback.message?.message_id);
     } catch (error) {
       await logBotError(chatId, 'nova_poshta', error, order);
       if (await promptForSettlementChoice(
@@ -2498,6 +2515,19 @@ async function handleCallback(bot, callback, lambdaEvent) {
     let shipment = session?.mode === 'confirm_nova_poshta_ttn' && session.orderId === id
       ? session.shipment
       : null;
+    if (eligibleLinkedCheckout(order) || shipment?.linkedCheckout || callbackParts.length !== 2) {
+      const currentStamp = shipment?.linkedCheckout;
+      if (!currentStamp || !shipment.weight || callbackParts.length !== 3 ||
+          !/^[A-Za-z0-9_-]{12}$/u.test(currentStamp.nonce ?? '') || !safeEqual(currentStamp.nonce, callbackParts[1]) ||
+          !acceptLinkedCheckoutAdvance(order, shipment, {
+        operatorAuthorized: isPrivateBankOperator(cardOperator)
+      })) {
+        await replaceOrSendMessage(bot, chatId, messageId,
+          'Картка або суми змінилися. Відкрийте створення ТТН ще раз: покажу актуальний аванс і післяплату.',
+          { reply_markup: buttons(order) });
+        return;
+      }
+    }
     if (!shipment?.weight) {
       const recoveredOptions = parseShipmentPreviewOptions(callback.message?.text);
       if (!recoveredOptions) {
@@ -2571,10 +2601,36 @@ async function handleCallback(bot, callback, lambdaEvent) {
     }
     let createdWaybill = null;
     let checkboxPilot = null;
+    let linkedPrepared = null;
+    let linkedSelected = false;
     try {
+      let checkout = null;
+      let checkoutStorage = null;
+      let checkoutEtag = null;
+      let shippingOrder = order;
+      if (shipment.linkedCheckout) {
+        // Signed uncached canonical read at the action boundary. The session
+        // never substitutes its old monetary fields for the current card.
+        checkoutStorage = createMonobankPrepaymentStore({ lambdaEvent });
+        const fresh = await checkoutStorage.readOrder(order.id);
+        checkout = fresh.kind === 'found' && acceptLinkedCheckoutAdvance(fresh.order, shipment, {
+          operatorAuthorized: isPrivateBankOperator(cardOperator)
+        });
+        if (!checkout) {
+          // Neither carrier nor Checkbox were called. Keep the claim if its
+          // release cannot be proven; do not describe an unknown label.
+          try { await releaseAction('create-ttn', id); } catch {}
+          await replaceOrSendMessage(bot, chatId, messageId,
+            'Не вдалося підтвердити актуальну картку. Запити в Нову пошту та Checkbox не надсилали.',
+            { reply_markup: buttons(order) });
+          return;
+        }
+        checkoutEtag = fresh.etag;
+        shippingOrder = checkout.order;
+      }
       const waybill = await createNovaPoshtaWaybill(shipment);
       createdWaybill = waybill;
-      const attached = prepareFiscalReceiptDraft(attachTtn(order, waybill.ttn));
+      const attached = prepareFiscalReceiptDraft(attachTtn(shippingOrder, waybill.ttn));
       const updated = {
         ...attached,
         novaPoshtaRef: waybill.ref,
@@ -2586,21 +2642,34 @@ async function handleCallback(bot, callback, lambdaEvent) {
       // Keep local preparation separate from a real Checkbox Delivery link.
       let deliveryPreview = null;
       try {
-        deliveryPreview = buildNewCheckboxDeliveryPreview({ previousOrder: order, order: updated, shipment, waybill });
+        if (!checkout) deliveryPreview = buildNewCheckboxDeliveryPreview({ previousOrder: order, order: updated, shipment, waybill });
       } catch {
         // A preview can never block saving a waybill that has already been created.
       }
       if (deliveryPreview) updated.checkboxDeliveryPreview = deliveryPreview;
       let pilot = { kind: 'not_selected' };
+      let linked = { kind: 'not_selected' };
       try {
-        pilot = planCheckboxDeliveryPilot({ previousOrder: order, order: updated, shipment, waybill,
-          operatorAuthorized: isPrivateBankOperator(cardOperator) });
+        if (checkout) {
+          linked = planLinkedCheckout({ accepted: checkout, order: updated, shipment, waybill });
+        } else {
+          pilot = planCheckboxDeliveryPilot({ previousOrder: order, order: updated, shipment, waybill,
+            operatorAuthorized: isPrivateBankOperator(cardOperator) });
+        }
       } catch {
         // A Checkbox preflight failure must not block preserving the carrier TTN.
       }
       if (pilot.kind === 'prepared') updated.checkboxDeliveryIntent = pilot.intent;
-      await saveOrder(updated);
+      if (linked.kind === 'prepared') updated.checkboxDeliveryIntent = linked.intent;
+      if (checkoutStorage) {
+        const saved = await checkoutStorage.saveNewCheckboxWaybill({ order: updated, expectedEtag: checkoutEtag });
+        if (saved.kind !== 'saved') throw new Error('checkbox_order_revision_unverified');
+      } else {
+        await saveOrder(updated);
+      }
       await completeAction('create-ttn', id, { ttn: waybill.ttn, ref: waybill.ref });
+      linkedSelected = Boolean(checkout);
+      if (linked.kind === 'prepared') linkedPrepared = linked;
       await clearSession(chatId);
       await replaceOrSendMessage(bot, chatId, messageId, [
         `✅ ТТН створено: <b>${escapeHtml(waybill.ttn)}</b>`,
@@ -2608,7 +2677,9 @@ async function handleCallback(bot, callback, lambdaEvent) {
         waybill.estimatedDeliveryDate ? `Орієнтовна доставка: <b>${escapeHtml(waybill.estimatedDeliveryDate)}</b>` : '',
         'Натисніть кнопку етикетки нижче, щоб отримати PDF зі штрихкодом.',
         '',
-        pilot.kind === 'prepared' ? '⏳ Окремо створюю проєкт Checkbox Delivery для цієї ТТН.'
+        linkedSelected ? (linkedPrepared ? '⏳ Оформлюю чек авансу й проєкт на залишок у Checkbox.'
+          : linkedCheckoutNotice(linked.kind === 'not_selected' ? { kind: 'not_eligible' } : linked))
+          : pilot.kind === 'prepared' ? '⏳ Окремо створюю проєкт Checkbox Delivery для цієї ТТН.'
           : deliveryPreview ? formatNewCheckboxDeliveryPreview(deliveryPreview) : Number(updated.codAmount) > 0
             ? '⚠️ Checkbox Delivery: картку та післяплату не вдалося надійно звірити. У Checkbox нічого не надсилали.'
             : '',
@@ -2644,7 +2715,16 @@ async function handleCallback(bot, callback, lambdaEvent) {
         { reply_markup: { inline_keyboard: [[{ text: '✍️ Ввести ТТН вручну', callback_data: `ttn:${id}` }]] } }
       );
     }
-    if (checkboxPilot) {
+    if (linkedPrepared) {
+      let result;
+      try {
+        result = await registerLinkedCheckout({ prepared: linkedPrepared, lambdaEvent, readOrder: async orderId => {
+          const snapshot = await createMonobankPrepaymentStore({ lambdaEvent }).readOrder(orderId);
+          return snapshot.kind === 'found' ? snapshot.order : null;
+        } });
+      } catch { result = { kind: 'advance_unknown' }; }
+      await bot.sendMessage(chatId, linkedCheckoutNotice(result));
+    } else if (checkboxPilot) {
       // Payment project status is independent of waybill creation. Never run
       // this from an old callback, after a failed save, or in the TTN catch.
       let result;

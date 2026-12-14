@@ -1,0 +1,323 @@
+import { exactKopecks } from './exact-kopecks.js';
+import { ORDER_STATUSES } from './order-core.js';
+import { parseUniqueJson } from './parse-unique-json.js';
+import { getCatalogProduct, matchOrderSummaryToCatalog } from './product-catalog.js';
+
+// https://api.checkbox.ua/api/openapi.json and Checkbox's Nova Post example:
+// https://wiki.checkbox.ua/uk/api/np_eng#linking-a-waybill-ttn-to-a-cash-on-delivery-receipt
+const ORIGIN = 'https://api.checkbox.ua';
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu;
+const TTN = /^\d{14}$/u;
+const PHONE = /^\+?380\d{9}$/u;
+const EMAIL = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,63}$/iu;
+const OPAQUE = /^[a-z0-9][a-z0-9_.:-]{0,255}$/iu;
+const IBAN_LABEL = 'З поточного рахунку';
+const ETTN_LABEL = 'Експрес-накладна';
+const MAX_REPLY_BYTES = 192 * 1024;
+const DEFAULT_TIMEOUT_MS = 8500;
+const PENDING_READ_PAUSES_MS = [300, 800];
+
+const record = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const matches = (value, re) => typeof value === 'string' && re.test(value);
+const uuid = value => matches(value, UUID) ? value.toLowerCase() : null;
+const validEmail = value => matches(value, EMAIL) && value.length <= 160;
+const cents = value => Number.isSafeInteger(value) && value > 0 && value < 100_000_000_000;
+const validTax = value => Number.isSafeInteger(value) && value >= 0;
+const timestamp = value => typeof value === 'string' && value.length <= 40 && Number.isFinite(Date.parse(value));
+const safe = (kind, fields) => Object.freeze({ kind, ...fields });
+const only = (object, keys) => record(object) && Object.keys(object).every(key => keys.includes(key));
+
+function copyDelivery(delivery) {
+  if (!only(delivery, ['emails', 'phone']) || Object.keys(delivery).length !== 1) return null;
+  if (Array.isArray(delivery.emails) && delivery.emails.length === 1 && validEmail(delivery.emails[0])) {
+    return { emails: [delivery.emails[0]] };
+  }
+  return matches(delivery.phone, /^380\d{9}$/u) ? { phone: delivery.phone } : null;
+}
+
+function explicitDelivery(order, channel, verifiedContact) {
+  if (channel === 'none') return verifiedContact === undefined ? undefined : null;
+  if (channel === 'email' && validEmail(order.email) && verifiedContact === order.email) return { emails: [order.email] };
+  if (channel === 'sms' && matches(order.phone, PHONE) && verifiedContact === order.phone) return { phone: order.phone.replace(/^\+/u, '') };
+  return null;
+}
+
+function copyGoods(goods, taxCode, totalKopecks) {
+  if (!Array.isArray(goods) || !goods.length || goods.length > 10) return null;
+  const copied = [];
+  let total = 0n;
+  for (const item of goods) {
+    if (!only(item, ['good', 'quantity', 'is_return']) || item.is_return !== false ||
+        !Number.isInteger(item.quantity) || item.quantity < 1000 || item.quantity > 99000 || item.quantity % 1000 ||
+        !only(item.good, ['code', 'name', 'price', 'tax'])) return null;
+    const { code, name, price, tax } = item.good;
+    const known = typeof code === 'string' ? getCatalogProduct(code) : null;
+    if (!known || known.size === 'custom' || name !== known.name || !cents(price) || price !== exactKopecks(known.price) ||
+        !Array.isArray(tax) || tax.length !== 1 || tax[0] !== taxCode) return null;
+    total += BigInt(price) * BigInt(item.quantity / 1000);
+    copied.push({ good: { code, name, price, tax: [taxCode] }, quantity: item.quantity, is_return: false });
+  }
+  return total === BigInt(totalKopecks) ? copied : null;
+}
+
+/** Pure construction; caller must freshly verify the IBAN advance before a fiscal action. */
+export function buildCheckboxLinkedDeliveryPlan({
+  order, receiptId, senderPhone, taxCode, deliveryChannel = 'none', verifiedDeliveryContact
+} = {}) {
+  const id = uuid(receiptId);
+  if (!id || !matches(senderPhone, PHONE) || !validTax(taxCode) || !record(order) ||
+      order.source !== 'instagram' || order.status !== ORDER_STATUSES.AWAITING_NOVAPAY ||
+      order.prepaymentSource !== 'monobank_iban' || !timestamp(order.prepaymentReceivedAt) ||
+      !matches(order.ttn, TTN) || order.cancelledAt || order.closedAt || order.receiptNumber ||
+      order.receiptCreatedAt || order.fiscalReceipt || order.checkboxDelivery ||
+      order.novaPayReceivedAt || order.novaPaySettledAt || order.novaPayTransactionId) return null;
+
+  const [totalKopecks, prepaymentKopecks, codKopecks] = [order.totalAmount, order.prepaymentAmount, order.codAmount].map(exactKopecks);
+  if (![totalKopecks, prepaymentKopecks, codKopecks].every(cents) || totalKopecks - prepaymentKopecks !== codKopecks) return null;
+  const delivery = explicitDelivery(order, deliveryChannel, verifiedDeliveryContact);
+  if (delivery === null) return null;
+
+  const catalog = matchOrderSummaryToCatalog(order.itemsSummary, totalKopecks / 100);
+  if (catalog.status !== 'matched' || !Array.isArray(catalog.items)) return null;
+  const goods = copyGoods(catalog.items.map(item => ({
+    good: { code: item.sku, name: item.name, price: exactKopecks(item.unitPrice), tax: [taxCode] },
+    quantity: item.quantity * 1000, is_return: false
+  })), taxCode, totalKopecks);
+  if (!goods) return null;
+
+  return {
+    receiptId: id, ttn: order.ttn, totalKopecks, prepaymentKopecks, codKopecks, taxCode,
+    senderPhone: senderPhone.replace(/^\+/u, ''),
+    advanceBody: {
+      id, ettn: order.ttn, goods, payments: [{ type: 'CASHLESS', value: prepaymentKopecks, label: IBAN_LABEL }],
+      ...(delivery ? { delivery } : {})
+    },
+    ...(delivery ? { delivery } : {})
+  };
+}
+
+function copyPlan(plan) {
+  if (!record(plan) || !uuid(plan.receiptId) || !matches(plan.ttn, TTN) || !matches(plan.senderPhone, /^380\d{9}$/u) ||
+      !validTax(plan.taxCode) || ![plan.totalKopecks, plan.prepaymentKopecks, plan.codKopecks].every(cents) ||
+      plan.totalKopecks - plan.prepaymentKopecks !== plan.codKopecks ||
+      !only(plan.advanceBody, ['id', 'ettn', 'goods', 'payments', 'delivery']) ||
+      uuid(plan.advanceBody.id) !== uuid(plan.receiptId) || plan.advanceBody.ettn !== plan.ttn ||
+      !Array.isArray(plan.advanceBody.payments) || plan.advanceBody.payments.length !== 1) return null;
+  const [payment] = plan.advanceBody.payments;
+  if (!only(payment, ['type', 'value', 'label']) || payment.type !== 'CASHLESS' ||
+      payment.value !== plan.prepaymentKopecks || payment.label !== IBAN_LABEL) return null;
+  const goods = copyGoods(plan.advanceBody.goods, plan.taxCode, plan.totalKopecks);
+  if (!goods) return null;
+  const delivery = plan.delivery === undefined ? undefined : copyDelivery(plan.delivery);
+  const advanceDelivery = plan.advanceBody.delivery === undefined ? undefined : copyDelivery(plan.advanceBody.delivery);
+  if (delivery === null || advanceDelivery === null || JSON.stringify(delivery) !== JSON.stringify(advanceDelivery)) return null;
+  const receiptId = uuid(plan.receiptId);
+  return {
+    receiptId, ttn: plan.ttn, totalKopecks: plan.totalKopecks, prepaymentKopecks: plan.prepaymentKopecks,
+    codKopecks: plan.codKopecks, taxCode: plan.taxCode, senderPhone: plan.senderPhone, delivery,
+    advanceBody: {
+      id: receiptId, ettn: plan.ttn, goods,
+      payments: [{ type: 'CASHLESS', value: plan.prepaymentKopecks, label: IBAN_LABEL }],
+      ...(delivery ? { delivery } : {})
+    }
+  };
+}
+
+async function readJson(response) {
+  if (!response?.body?.getReader || !/^application\/json(?:\s*;|$)/iu.test(response.headers?.get('content-type') || '') ||
+      Number(response.headers.get('content-length')) > MAX_REPLY_BYTES) {
+    try { void response?.body?.cancel().catch(() => {}); } catch {}
+    return null;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let size = 0, text = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) return null;
+      size += value.byteLength;
+      if (size > MAX_REPLY_BYTES) return null;
+      text += decoder.decode(value, { stream: true });
+    }
+    return parseUniqueJson(text + decoder.decode());
+  } catch { return null; }
+  finally {
+    try { void reader.cancel().catch(() => {}); } catch {}
+    reader.releaseLock();
+  }
+}
+
+function validConfig(config) {
+  return record(config) && uuid(config.cashRegisterId) && matches(config.cashierPin, /^\d{4,12}$/u) &&
+    matches(config.licenseKey, /^[A-Za-z0-9_.=+:/-]{8,180}$/u);
+}
+
+function abortablePause(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('Checkbox deadline'));
+      return;
+    }
+    const cleanup = () => signal.removeEventListener('abort', abort);
+    const timer = setTimeout(() => { cleanup(); resolve(); }, ms);
+    const abort = () => { clearTimeout(timer); cleanup(); reject(new Error('Checkbox deadline')); };
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
+function receiptProof(value, plan, registerId, shiftId) {
+  const identity = { receiptId: plan.receiptId };
+  if (uuid(value?.id) !== plan.receiptId) return safe('outcome_unknown', identity);
+  const top = value.cash_register_id, nested = value.shift?.cash_register?.id;
+  if ((top != null && uuid(top) !== registerId) || (nested != null && uuid(nested) !== registerId) ||
+      (top == null && nested == null) || (shiftId && uuid(value.shift_id ?? value.shift?.id) !== shiftId) ||
+      value.is_test === true || value.type !== 'SELL' || value.total_sum !== plan.prepaymentKopecks ||
+      value.total_payment !== plan.prepaymentKopecks || value.total_rest !== 0 ||
+      !Array.isArray(value.payments) || value.payments.length !== 1 ||
+      value.payments[0]?.type !== 'CASHLESS' || value.payments[0]?.value !== plan.prepaymentKopecks) {
+    return safe('outcome_unknown', identity);
+  }
+  if (value.status === 'CREATED') return safe('advance_pending', identity);
+  const relationId = value.pre_payment_relation_id, fiscalCode = value.fiscal_code;
+  if (value.status !== 'DONE' || value.is_created_offline === true ||
+      !matches(relationId, OPAQUE) || !matches(fiscalCode, OPAQUE) ||
+      !timestamp(value.fiscal_date)) return safe('outcome_unknown', identity);
+  return safe('advance_confirmed', { receiptId: plan.receiptId, relationId, fiscalCode });
+}
+
+function verifiedChain(value, plan, proof) {
+  const chain = value?.receipt_chain;
+  const before = chain?.pre_payment_receipts;
+  const returns = chain?.returned_receipts;
+  const mapping = chain?.returned_receipts_mapping;
+  return value?.relation_id === proof.relationId && value.pre_payment_status === 'PARTIAL_PAID' &&
+    value.paid_sum === plan.prepaymentKopecks && value.total_sum === plan.totalKopecks &&
+    value.left_to_pay === plan.codKopecks && (value.paid_by_cash_sum == null || value.paid_by_cash_sum === 0) &&
+    (value.receipt_chain_count == null || value.receipt_chain_count === 1) && value.is_debt_receipt !== true &&
+    Array.isArray(before) && before.length === 1 && uuid(before[0]) === plan.receiptId &&
+    chain.after_payment_receipt == null && (returns == null || (Array.isArray(returns) && returns.length === 0)) &&
+    (mapping == null || (record(mapping) && Object.keys(mapping).length === 0));
+}
+
+async function run({
+  plan: input, config, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS,
+  beforeCreate = () => true, advanceProof, waitForPending = false
+} = {}, step) {
+  if (!validConfig(config) || typeof fetchImpl !== 'function' || typeof beforeCreate !== 'function' ||
+      !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 12000) return safe('not_configured');
+  let plan;
+  try { plan = copyPlan(input); } catch {}
+  if (!plan) return safe('invalid_project');
+  if (step === 'project' && (advanceProof?.kind !== 'advance_confirmed' || uuid(advanceProof.receiptId) !== plan.receiptId ||
+      !matches(advanceProof.relationId, OPAQUE) || !matches(advanceProof.fiscalCode, OPAQUE))) return safe('chain_unverified');
+  const registerId = uuid(config.cashRegisterId);
+  const identity = { receiptId: plan.receiptId };
+  const controller = new AbortController();
+  const headers = {
+    accept: 'application/json', 'content-type': 'application/json',
+    'X-Client-Name': 'MIVA Telegram Delivery', 'X-Client-Version': '1.0.0', 'X-License-Key': config.licenseKey
+  };
+  let phase = 'register_unverified', timer, pendingProof;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => { controller.abort(); reject(new Error('Checkbox deadline')); }, timeoutMs);
+  });
+  const request = (path, method, expected, { body, token, write = false } = {}) => {
+    const pending = Promise.resolve().then(async () => {
+      if (controller.signal.aborted) return null;
+      if (write) {
+        phase = 'not_sent';
+        if (await beforeCreate() !== true || controller.signal.aborted) return null;
+        phase = 'outcome_unknown';
+      }
+      const response = await fetchImpl(`${ORIGIN}${path}`, {
+        method, headers: { ...headers, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        signal: controller.signal, redirect: 'error',
+        ...(body === undefined ? {} : { body: JSON.stringify(body) })
+      });
+      if (controller.signal.aborted || response?.redirected || response?.status !== expected) {
+        try { void response?.body?.cancel().catch(() => {}); } catch {}
+        return { status: controller.signal.aborted || response?.redirected ? 0 : response?.status };
+      }
+      return { status: expected, data: await readJson(response) };
+    });
+    return Promise.race([pending, deadline]);
+  };
+  try {
+    const register = (await request('/api/v1/cash-registers/info', 'GET', 200))?.data;
+    if (uuid(register?.id) !== registerId || register.is_test !== false) return safe(phase, identity);
+    phase = 'auth_failed';
+    const signedIn = await request('/api/v1/cashier/signinPinCode', 'POST', 200, { body: { pin_code: config.cashierPin } });
+    const token = signedIn?.data?.access_token;
+    if (!matches(token, /^[A-Za-z0-9_.-]{16,8192}$/u)) return safe(phase, identity);
+
+    if (step === 'advance') {
+      phase = 'shift_unverified';
+      const shift = (await request('/api/v1/cashier/shift', 'GET', 200, { token }))?.data;
+      const shiftId = uuid(shift?.id);
+      if (register.has_shift !== true || !shiftId || shift.status !== 'OPENED' || shift.closed_at != null ||
+          uuid(shift.cash_register?.id) !== registerId || shift.cash_register.active !== true) return safe(phase, identity);
+      phase = 'tax_unverified';
+      if (!Array.isArray(shift.taxes) || shift.taxes.filter(tax => tax?.code === plan.taxCode).length !== 1) return safe(phase, identity);
+      const response = await request('/api/v1/prepayment-receipts', 'POST', 201, { body: plan.advanceBody, token, write: true });
+      return phase === 'outcome_unknown' ? receiptProof(response?.data, plan, registerId, shiftId) : safe(phase, identity);
+    }
+
+    phase = 'outcome_unknown';
+    const checkReceipt = async () => {
+      const seen = await request(`/api/v1/receipts/${plan.receiptId}`, 'GET', 200, { token });
+      return seen?.status === 429 ? safe('advance_pending', identity) : receiptProof(seen?.data, plan, registerId);
+    };
+    const proof = await checkReceipt();
+    if (step === 'read') {
+      if (waitForPending !== true || proof.kind !== 'advance_pending') return proof;
+      pendingProof = proof;
+      for (const ms of PENDING_READ_PAUSES_MS) {
+        await Promise.race([abortablePause(ms, controller.signal), deadline]);
+        const next = await checkReceipt();
+        if (next.kind !== 'advance_pending') {
+          // A timeout can race the abort-aware fetch result. Keep the last
+          // genuine pending proof only for this known deadline.
+          return controller.signal.aborted ? pendingProof : next;
+        }
+        pendingProof = next;
+      }
+      return pendingProof;
+    }
+    phase = 'chain_unverified';
+    if (proof.kind !== 'advance_confirmed' || proof.relationId !== advanceProof.relationId || proof.fiscalCode !== advanceProof.fiscalCode) {
+      return safe(phase, identity);
+    }
+    const chain = await request(`/api/v1/prepayment-receipts/${encodeURIComponent(proof.relationId)}`, 'GET', 200, { token });
+    if (!verifiedChain(chain?.data, plan, proof)) return safe(phase, identity);
+    // The verified relation (not "0 грн") carries the remaining sum into the
+    // linked project. Both current request schema and the Wiki JSON place
+    // relationId beside payments, never inside a payment object.
+    const payload = {
+      provider: 'novapost', receiptRelationId: proof.relationId, senderPhone: plan.senderPhone,
+      receipt_body: {
+        payments: [{ value: 0, type: 'ETTN', label: ETTN_LABEL, ettn: plan.ttn }],
+        relationId: proof.relationId, ...(plan.delivery ? { delivery: plan.delivery } : {})
+      }
+    };
+    const created = (await request('/api/v1/ettn/prepayment', 'POST', 200, { body: payload, token, write: true }))?.data;
+    if (phase !== 'outcome_unknown') return safe(phase, identity);
+    const projectId = uuid(created?.id);
+    if (!projectId || created.ettnNumber !== plan.ttn || created.receiptRelationId !== proof.relationId ||
+        uuid(created.cashRegister?.id) !== registerId || !matches(created.status, /^created$/iu) ||
+        (created.totalSum !== 0 && created.totalSum !== plan.codKopecks) ||
+        (created.provider != null && created.provider !== 'novapost') ||
+        (created.rawError != null && created.rawError !== '') ||
+        (created.receiptBody?.relationId != null && created.receiptBody.relationId !== proof.relationId)) return safe(phase, identity);
+    return safe('created', { projectId, ttn: plan.ttn, receiptId: plan.receiptId, relationId: proof.relationId });
+  } catch { return pendingProof && controller.signal.aborted ? pendingProof : safe(phase, identity); }
+  finally { clearTimeout(timer); controller.abort(); }
+}
+
+/** Caller must already durably claim this deterministic receipt UUID. Never retry a write. */
+export const createCheckboxAdvanceReceipt = options => run(options, 'advance');
+/** One read-only check by default; optional finite polling uses the same auth and deadline. */
+export const readCheckboxAdvanceReceipt = options => run(options, 'read');
+/** Caller must separately claim the linked project for this exact TTN. */
+export const createCheckboxLinkedDeliveryProject = options => run(options, 'project');

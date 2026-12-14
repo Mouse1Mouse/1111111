@@ -2,20 +2,30 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { handler } from '../netlify/functions/telegram-webhook.js';
 import { createOrder } from '../netlify/lib/order-core.js';
+import { checkboxDeliveryAdvanceId } from '../netlify/lib/checkbox-delivery-linked-attempt.js';
+import { linkedCheckoutPreview } from '../netlify/lib/checkbox-delivery-linked.js';
 
-test('one Telegram confirmation saves the new waybill, reserves it, then requests one Checkbox project', async () => {
-  const id = 'MIVA-SYNTHETIC-COD';
+async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongChain = false, callback,
+  stale = false, mutateDuringCarrier = false, createdBeforeCutover = false } = {}) {
+  const mixed = mode === 'linked';
+  const id = mixed ? 'MIVA-SYNTHETIC-LINKED' : 'MIVA-SYNTHETIC-COD';
   const ttn = '20450000000011';
   const registerId = 'c3798eba-1e60-4570-9071-5a1a8956bb84';
   const projectId = 'fe422c47-cfe7-431e-8465-42ecf950c901';
+  const shiftId = '7691d783-57d5-4db4-bf9f-677b0569981d';
+  const relationId = 'server-unique-173';
+  const advanceId = checkboxDeliveryAdvanceId(ttn);
   const siteId = 'f70335b2-44e1-4f20-8dbd-a5efbaacdfd9';
   const orderKey = `orders/${id}.json`;
   const attemptKey = `actions/checkbox-delivery/${ttn}.json`;
+  const nonce = 'validNonce12';
   const order = createOrder({ id, customerName: 'Synthetic customer', phone: '+380671111111',
-    itemsSummary: 'Комплект постільної білизни двоспальний', totalAmount: 1750, prepaymentAmount: 0 });
+    itemsSummary: 'Комплект постільної білизни двоспальний', totalAmount: 1750, prepaymentAmount: mixed ? 200 : 0 },
+  createdBeforeCutover ? { now: new Date(Date.now() - 3_600_000).toISOString() } : {});
   const settings = { TELEGRAM_WEBHOOK_SECRET: 'synthetic-secret', TELEGRAM_BOT_TOKEN: 'synthetic-bot',
     TELEGRAM_OPERATOR_CHAT_IDS: '42,99', MIVA_MONOBANK_OPERATOR_CHAT_IDS: '42,99',
-    NOVA_POSHTA_API_KEY: 'synthetic-carrier-key', MIVA_CHECKBOX_DELIVERY_PILOT: `${id}@${new Date(Date.now() - 10_000).toISOString()}`,
+    NOVA_POSHTA_API_KEY: 'synthetic-carrier-key', MIVA_CHECKBOX_DELIVERY_PILOT: mixed ? undefined : `${id}@${new Date(Date.now() - 10_000).toISOString()}`,
+    MIVA_CHECKBOX_LINKED_START_AT: mixed ? new Date(Date.now() - 10_000).toISOString() : undefined,
     MIVA_CHECKBOX_DELIVERY_CASH_REGISTER_ID: registerId, MIVA_CHECKBOX_DELIVERY_TAX_CODE: '8',
     CHECKBOX_CASHIER_PIN: '654321', CHECKBOX_LICENSE_KEY: 'synthetic-cashier-license', NETLIFY_BLOBS_CONTEXT: undefined };
   const previous = Object.fromEntries(Object.keys(settings).map(name => [name, process.env[name]]));
@@ -24,16 +34,25 @@ test('one Telegram confirmation saves the new waybill, reserves it, then request
   }
   const originalFetch = globalThis.fetch;
   const data = new Map(), messages = [], outbound = [];
+  const advanceDone = {
+    id: advanceId, shift_id: shiftId, cash_register_id: registerId, type: 'SELL', status: 'DONE',
+    total_sum: 20000, total_payment: 20000, total_rest: 0, payments: [{ type: 'CASHLESS', value: 20000 }],
+    pre_payment_relation_id: relationId, fiscal_code: '1234567890', fiscal_date: new Date().toISOString()
+  };
   let version = 0, updateId = 700;
   const put = (key, text) => {
     const etag = `etag-${++version}`;
     data.set(key, { text, etag });
     return new Response(null, { status: 200, headers: { etag } });
   };
-  const shipment = { recipientName: 'Synthetic Customer', recipientPhone: '380671111111', recipientCityName: 'Test',
-    warehouseNumber: '1', totalAmount: 1750, codAmount: 1750, weight: 2, seatsAmount: 1, description: 'Synthetic',
+  const shipment = { orderId: id, recipientName: 'Synthetic Customer', recipientPhone: '380671111111', recipientCityName: 'Test',
+    warehouseNumber: '1', totalAmount: 1750, codAmount: mixed ? 1550 : 1750, weight: 2, seatsAmount: 1, description: 'Synthetic',
     dimensions: { length: 44, width: 34, height: 5 }, deliveryPayer: 'Recipient',
     sender: { cityRef: 'city', ref: 'sender', addressRef: 'address', contactRef: 'contact', phone: '380671111111' } };
+  if (mixed && !stale) {
+    const stamp = linkedCheckoutPreview(order, shipment);
+    if (stamp) shipment.linkedCheckout = { ...stamp, nonce };
+  }
   put(orderKey, JSON.stringify(order));
   put('sessions/42.json', JSON.stringify({ mode: 'confirm_nova_poshta_ttn', orderId: id, shipment }));
   globalThis.fetch = async (target, options = {}) => {
@@ -68,13 +87,56 @@ test('one Telegram confirmation saves the new waybill, reserves it, then request
     }
     if (url.hostname === 'api.novaposhta.ua') {
       outbound.push('waybill');
-      assert.equal(JSON.parse(options.body).methodProperties.AfterpaymentOnGoodsCost, '1750.00');
+      assert.equal(JSON.parse(options.body).methodProperties.AfterpaymentOnGoodsCost, mixed ? '1550.00' : '1750.00');
+      if (mutateDuringCarrier) put(orderKey, JSON.stringify({ ...order, city: 'ConcurrentEdit' }));
       return Response.json({ success: true, data: [{ IntDocNumber: ttn, Ref: 'synthetic-carrier-ref' }], errors: [], warnings: [] });
     }
     assert.equal(url.hostname, 'api.checkbox.ua', 'no other vendor egress');
     outbound.push(url.pathname);
-    if (url.pathname === '/api/v1/cash-registers/info') return Response.json({ id: registerId, is_test: false });
+    if (url.pathname === '/api/v1/cash-registers/info') return Response.json({ id: registerId, is_test: false, has_shift: true });
     if (url.pathname === '/api/v1/cashier/signinPinCode') return Response.json({ access_token: 'synthetic.access.token' });
+    if (mixed) {
+      if (url.pathname === '/api/v1/cashier/shift') {
+        return Response.json({ id: shiftId, cash_register: { id: registerId, active: true },
+          status: 'OPENED', taxes: [{ code: 8 }] });
+      }
+      if (url.pathname === '/api/v1/prepayment-receipts') {
+        assert.equal(method, 'POST');
+        const saved = JSON.parse(data.get(orderKey).text);
+        assert.equal(saved.ttn, ttn);
+        assert.ok(saved.prepaymentReceivedAt, 'same click records operator attestation, not a bank verification');
+        assert.equal(saved.prepaymentTransactionId, '');
+        assert.equal(saved.checkboxDeliveryIntent.state, 'linked_hold');
+        assert.equal(JSON.parse(data.get(attemptKey).text).state, 'advance_reserved');
+        const payload = JSON.parse(options.body);
+        assert.equal(payload.id, advanceId);
+        assert.equal(payload.goods[0].good.price, 175000);
+        assert.equal(payload.payments[0].value, 20000);
+        assert.equal(payload.ettn, ttn);
+        if (advanceStatus === 'unknown') throw new Error('simulated lost fiscal reply');
+        if (advanceStatus === 'pending') return Response.json({ ...advanceDone, status: 'CREATED', fiscal_code: null,
+          pre_payment_relation_id: null, fiscal_date: null }, { status: 201 });
+        return Response.json(advanceDone, { status: 201 });
+      }
+      if (url.pathname === `/api/v1/receipts/${advanceId}`) {
+        return advanceStatus === 'pending' ? Response.json({}, { status: 429 }) : Response.json(advanceDone);
+      }
+      if (url.pathname === `/api/v1/prepayment-receipts/${relationId}`) {
+        return Response.json({ relation_id: relationId, pre_payment_status: 'PARTIAL_PAID', total_sum: 175000,
+          paid_sum: 20000, left_to_pay: wrongChain ? 154900 : 155000, receipt_chain: { pre_payment_receipts: [advanceId] } });
+      }
+      assert.equal(url.pathname, '/api/v1/ettn/prepayment', 'never sell or send a manual receipt');
+      assert.equal(method, 'POST');
+      const state = JSON.parse(data.get(attemptKey).text);
+      assert.equal(state.state, 'project_reserved');
+      assert.equal(state.relationId, relationId);
+      const payload = JSON.parse(options.body);
+      assert.equal(payload.receiptRelationId, relationId);
+      assert.equal(payload.receipt_body.relationId, relationId);
+      assert.equal(payload.receipt_body.payments[0].ettn, ttn);
+      return Response.json({ id: projectId, ettnNumber: ttn, receiptRelationId: relationId, totalSum: 0,
+        cashRegister: { id: registerId }, status: 'created' });
+    }
     assert.equal(url.pathname, '/api/v1/ettn', 'only a deferred project, never a receipt or SMS endpoint');
     assert.equal(method, 'POST');
     assert.equal(JSON.parse(data.get(orderKey).text).ttn, ttn);
@@ -86,12 +148,17 @@ test('one Telegram confirmation saves the new waybill, reserves it, then request
     return Response.json({ id: projectId, ettnNumber: ttn, status: 'created', provider: 'novapost',
       cashRegister: { id: registerId }, totalSum: 175000 });
   };
-  const click = action => handler({ httpMethod: 'POST', headers: { 'x-telegram-bot-api-secret-token': 'synthetic-secret',
+  const click = (action, suppliedNonce = shipment.linkedCheckout ? nonce : undefined) => handler({ httpMethod: 'POST', headers: { 'x-telegram-bot-api-secret-token': 'synthetic-secret',
     'x-nf-site-id': siteId, 'x-nf-deploy-id': 'synthetic-deploy' },
   blobs: Buffer.from(JSON.stringify({ url: 'https://ordinary-blobs.invalid', token: 'synthetic-blob-token' })).toString('base64'),
-  body: JSON.stringify({ update_id: ++updateId, callback_query: { id: 'synthetic', data: `${action}:${id}`,
+  body: JSON.stringify({ update_id: ++updateId, callback_query: { id: 'synthetic',
+    data: `${action}:${action === 'np_create' && suppliedNonce ? `${suppliedNonce}:` : ''}${id}`,
     from: { id: 42, is_bot: false }, message: { chat: { id: 42, type: 'private' }, message_id: 7 } } }) });
   try {
+    if (callback) {
+      await callback({ click, messages, outbound, data, orderKey, attemptKey });
+      return;
+    }
     assert.equal((await click('np_create')).statusCode, 200);
     assert.deepEqual(outbound, ['waybill', '/api/v1/cash-registers/info', '/api/v1/cashier/signinPinCode', '/api/v1/ettn']);
     assert.equal(JSON.parse(data.get(attemptKey).text).state, 'created');
@@ -111,4 +178,80 @@ test('one Telegram confirmation saves the new waybill, reserves it, then request
       if (value === undefined) delete process.env[name]; else process.env[name] = value;
     }
   }
-});
+}
+
+test('one Telegram confirmation saves the new waybill, reserves it, then requests one Checkbox project', checkoutFixture);
+
+test('same Telegram click attests the card advance, issues it and links the actual TTN once', () => checkoutFixture({
+  mode: 'linked', callback: async ({ click, messages, outbound, data, orderKey, attemptKey }) => {
+    assert.equal((await click('np_create')).statusCode, 200);
+    assert.equal(JSON.parse(data.get(attemptKey).text).state, 'created');
+    assert.match(messages.at(-1).text, /Аванс фіскалізовано.*Проєкт на залишок прив’язано/u);
+    assert.match(messages.at(-1).text, /зараз його ще не підтверджено/u);
+    const saved = JSON.parse(data.get(orderKey).text);
+    assert.equal(saved.receiptNumber, '');
+    assert.equal(saved.fiscalReceipt, undefined);
+    assert.equal((await click('np_create')).statusCode, 200);
+    assert.equal((await click('novapay_confirm')).statusCode, 200);
+    assert.equal((await click('fiscal_preview')).statusCode, 200);
+    assert.equal(outbound.filter(path => path === 'waybill').length, 1);
+    assert.equal(outbound.filter(path => path === '/api/v1/prepayment-receipts').length, 1);
+    assert.equal(outbound.filter(path => path === '/api/v1/ettn/prepayment').length, 1);
+    assert.match(messages.at(-1).text, /щоб не оформити другий чек/u);
+    assert.doesNotMatch(JSON.stringify(messages), /mono_card:|novapay_check:|cb_ettn_status:/u);
+  }
+}));
+
+for (const [advanceStatus, wrongChain, state, notice] of [
+  ['unknown', false, 'advance_reserved', /Статус чека авансу невідомий/u],
+  ['pending', false, 'advance_processing', /ще не підтвердив фіскалізацію/u],
+  ['done', true, 'project_reserved', /Аванс фіскалізовано, але проєкт на залишок не надіслано/u]
+]) {
+  test(`linked checkout is safe after advance ${advanceStatus} (chain mismatch=${wrongChain})`, () => checkoutFixture({
+    mode: 'linked', advanceStatus, wrongChain, callback: async ({ click, messages, outbound, data, orderKey, attemptKey }) => {
+      assert.equal((await click('np_create')).statusCode, 200);
+      assert.equal(JSON.parse(data.get(attemptKey).text).state, state);
+      assert.match(messages.at(-1).text, notice);
+      assert.ok(JSON.parse(data.get(orderKey).text).ttn);
+      await click('np_create');
+      assert.equal(outbound.filter(path => path === '/api/v1/prepayment-receipts').length, 1);
+      assert.equal(outbound.filter(path => path === '/api/v1/ettn/prepayment').length, 0);
+    }
+  }));
+}
+
+test('pre-activation Telegram preview cannot quietly attest or fiscalize a mixed payment', () => checkoutFixture({
+  mode: 'linked', stale: true, callback: async ({ click, messages, outbound, data, attemptKey }) => {
+    assert.equal((await click('np_create')).statusCode, 200);
+    assert.doesNotMatch(JSON.stringify(messages), /Аванс фіскалізовано/u);
+    assert.match(messages.at(-1).text, /Картка або суми змінилися/u);
+    assert.deepEqual(outbound, []);
+    assert.equal(data.has(attemptKey), false);
+  }
+}));
+
+test('a stale callback for the same card cannot attest the current mixed payment', () => checkoutFixture({
+  mode: 'linked', callback: async ({ click, messages, outbound }) => {
+    assert.equal((await click('np_create', 'olderNonce12')).statusCode, 200);
+    assert.match(messages.at(-1).text, /Картка або суми змінилися/u);
+    assert.deepEqual(outbound, []);
+  }
+}));
+
+test('a concurrent canonical card edit after carrier POS creation suppresses fiscal calls and preserves the edit', () => checkoutFixture({
+  mode: 'linked', mutateDuringCarrier: true, callback: async ({ click, messages, outbound, data, orderKey, attemptKey }) => {
+    assert.equal((await click('np_create')).statusCode, 200);
+    assert.deepEqual(outbound, ['waybill']);
+    assert.equal(data.has(attemptKey), false);
+    assert.equal(JSON.parse(data.get(orderKey).text).city, 'ConcurrentEdit');
+    assert.match(messages.at(-1).text, /Не створюйте другу ТТН/u);
+  }
+}));
+
+test('an order created before the cutover never enters linked checkout even on a newly issued TTN', () => checkoutFixture({
+  mode: 'linked', createdBeforeCutover: true, callback: async ({ click, outbound, data, attemptKey }) => {
+    assert.equal((await click('np_create')).statusCode, 200);
+    assert.deepEqual(outbound, ['waybill']);
+    assert.equal(data.has(attemptKey), false);
+  }
+}));

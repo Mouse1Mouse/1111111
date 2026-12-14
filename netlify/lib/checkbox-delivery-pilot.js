@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { buildNewCheckboxDeliveryPreview } from './checkbox-delivery-preview.js';
 import { buildCheckboxDeliveryProjectBody, createCheckboxDeliveryProject } from './checkbox-delivery-client.js';
 import { createCheckboxDeliveryAttemptStore } from './checkbox-delivery-attempt.js';
+import { holdsLinkedCheckboxReceipt } from './checkbox-delivery-linked.js';
 
 const ORDER_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/u;
 const TTN = /^\d{14}$/u;
@@ -34,6 +35,7 @@ function configuration(env) {
 }
 
 export function holdsManualCheckboxReceipt(order) {
+  if (holdsLinkedCheckboxReceipt(order)) return true;
   const marker = order?.checkboxDeliveryIntent;
   return Boolean(marker?.version === 1 && marker.state === 'pilot_hold' &&
     marker.orderId === order.id && typeof marker.ttn === 'string' && TTN.test(marker.ttn) && marker.ttn === order.ttn &&

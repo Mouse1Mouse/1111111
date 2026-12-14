@@ -344,6 +344,35 @@ export function createMonobankPrepaymentStore({ fetchImpl = globalThis.fetch, st
         return Object.freeze({ kind: 'found', order: found.data, etag: found.etag });
       } catch { return simple('store_unverified'); }
     },
+    // Shared strong-order transport; this path does not call the bank or
+    // alter statement bindings. Preserve a new carrier result only against
+    // the exact canonical card that was approved before the carrier POST.
+    async saveNewCheckboxWaybill({ order, expectedEtag } = {}) {
+      try {
+        const id = order?.id;
+        const marker = order?.checkboxDeliveryIntent;
+        if (!key(id, ORDER) || !key(expectedEtag, ETAG) || !key(order.ttn, /^\d{14}$/u) ||
+            !key(order.novaPoshtaRef, /^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/u) ||
+            canonicalTimestamp(order.novaPoshtaCreatedAt) === null || order.source !== 'instagram' ||
+            order.prepaymentSource !== 'monobank_iban' || order.status !== 'awaiting_novapay' ||
+            !order.prepaymentReceivedAt || exactKopecks(order.prepaymentReceivedAmount ?? order.prepaymentAmount) !==
+            exactKopecks(order.prepaymentAmount) || order.monobankPrepaymentEvidence ||
+            (marker && (marker.version !== 2 || marker.state !== 'linked_hold' || marker.orderId !== id ||
+              marker.ttn !== order.ttn || marker.preparedAt !== order.novaPoshtaCreatedAt))) return simple('invalid_order');
+        const io = scope();
+        const before = await io.get(orderKey(id));
+        if (!isOrder(before, id) || before.etag !== expectedEtag || before.data.ttn ||
+            before.data.checkboxDeliveryIntent || before.data.receiptNumber || before.data.fiscalReceipt ||
+            before.data.novaPayReceivedAt || before.data.closedAt || before.data.cancelledAt) return simple('order_revision_conflict');
+        const allowed = new Set(['ttn', 'novaPoshtaRef', 'novaPoshtaDeliveryCost', 'novaPoshtaEstimatedDeliveryDate',
+          'novaPoshtaCreatedAt', 'checkboxDeliveryIntent', 'prepaymentReceivedAt', 'prepaymentReceivedAmount',
+          'prepaymentTransactionId', 'updatedAt', 'status']);
+        const keys = new Set([...Object.keys(before.data), ...Object.keys(order)]);
+        if ([...keys].some(k => !allowed.has(k) && digest(before.data[k] ?? null) !== digest(order[k] ?? null))) return simple('invalid_order');
+        if (!await io.put(orderKey(id), order, { onlyIfMatch: expectedEtag })) return simple('order_revision_conflict');
+        return simple('saved');
+      } catch { return simple('store_unverified'); }
+    },
     saveMonobankCandidate: input => saveCandidate(input, false),
     readMonobankCandidate: input => readCandidate(input, false),
     saveMonobankCardCandidate: input => saveCandidate(input, true),
