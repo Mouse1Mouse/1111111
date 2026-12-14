@@ -9,6 +9,7 @@ import {
 import { checkboxDeliveryAdvanceId, createCheckboxDeliveryLinkedAttemptStore } from './checkbox-delivery-linked-attempt.js';
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
+const FISCAL_NUMBER = /^\d{10}$/u;
 const RELATION = /^[A-Za-z0-9][A-Za-z0-9._:/+=-]{0,119}$/u;
 const TTN = /^\d{14}$/u;
 const ORDER_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/u;
@@ -26,12 +27,17 @@ function rollout(env, now) {
   const ms = dateMs(start);
   if (ms === null || ms > now) return null;
   const cashRegisterId = env.MIVA_CHECKBOX_DELIVERY_CASH_REGISTER_ID?.trim().toLowerCase();
+  const cashRegisterFiscalNumber = env.MIVA_CHECKBOX_LINKED_FISCAL_REGISTER?.trim();
   const cashierPin = env.CHECKBOX_CASHIER_PIN?.trim();
   const licenseKey = env.CHECKBOX_LICENSE_KEY?.trim();
   const tax = env.MIVA_CHECKBOX_DELIVERY_TAX_CODE?.trim();
-  if (!UUID.test(cashRegisterId ?? '') || !/^\d{4,12}$/u.test(cashierPin ?? '') ||
+  if ((!cashRegisterId && !cashRegisterFiscalNumber) || (cashRegisterId && !UUID.test(cashRegisterId)) ||
+      (cashRegisterFiscalNumber && !FISCAL_NUMBER.test(cashRegisterFiscalNumber)) || !/^\d{4,12}$/u.test(cashierPin ?? '') ||
       !/^[A-Za-z0-9_.=+:/-]{8,180}$/u.test(licenseKey ?? '') || !/^\d{1,2}$/u.test(tax ?? '')) return null;
-  return { start, ms, config: { cashRegisterId, cashierPin, licenseKey, taxCode: Number(tax) }, taxCode: Number(tax) };
+  return { start, ms, registerRef: cashRegisterFiscalNumber ?? cashRegisterId, config: {
+    cashRegisterId: cashRegisterId || undefined, cashRegisterFiscalNumber: cashRegisterFiscalNumber || undefined,
+    cashierPin, licenseKey, taxCode: Number(tax)
+  }, taxCode: Number(tax) };
 }
 
 function hasReceiptOrSettlement(order) {
@@ -94,7 +100,8 @@ export function holdsLinkedCheckboxReceipt(order) {
   const m = order?.checkboxDeliveryIntent;
   const start = dateMs(m?.start), time = dateMs(m?.preparedAt), created = dateMs(order?.createdAt);
   return Boolean(m?.version === 2 && m.state === 'linked_hold' && order.id === m.orderId && order.ttn === m.ttn &&
-    TTN.test(m.ttn ?? '') && UUID.test(m.cashRegisterId ?? '') && SHA256.test(m.payloadHash ?? '') &&
+    TTN.test(m.ttn ?? '') && (UUID.test(m.registerRef ?? '') || FISCAL_NUMBER.test(m.registerRef ?? '')) &&
+    SHA256.test(m.payloadHash ?? '') &&
     m.preparedAt === order.novaPoshtaCreatedAt && start !== null && time !== null && created !== null &&
     start <= created && created <= time && /^380\d{9}$/u.test(m.senderPhone ?? ''));
 }
@@ -116,7 +123,7 @@ export function planLinkedCheckout({ accepted, order, shipment, waybill }, { env
   const plan = checkoutPlan(order, senderPhone, selected.taxCode);
   if (!plan) return safe('not_eligible');
   return { kind: 'prepared', intent: { version: 2, state: 'linked_hold', orderId: order.id, ttn: order.ttn,
-    preparedAt: preview.preparedAt, start: selected.start, cashRegisterId: selected.config.cashRegisterId,
+    preparedAt: preview.preparedAt, start: selected.start, registerRef: selected.registerRef,
     senderPhone, payloadHash: hash(plan) } };
 }
 
@@ -130,11 +137,12 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent 
   if (prepared?.kind !== 'prepared' || typeof readOrder !== 'function') return safe('not_selected');
   const { intent } = prepared;
   const selected = rollout(env, now());
-  if (!selected || intent.start !== selected.start || intent.cashRegisterId !== selected.config.cashRegisterId) return safe('not_configured');
+  if (!selected || intent.start !== selected.start || intent.registerRef !== selected.registerRef) return safe('not_configured');
   const matchesGate = () => {
     const active = rollout(env, now());
     return active?.start === selected.start && active.taxCode === selected.taxCode &&
       active.config.cashRegisterId === selected.config.cashRegisterId &&
+      active.config.cashRegisterFiscalNumber === selected.config.cashRegisterFiscalNumber &&
       active.config.licenseKey === selected.config.licenseKey && active.config.cashierPin === selected.config.cashierPin;
   };
   const loadPlan = async () => {

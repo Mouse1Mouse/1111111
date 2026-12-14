@@ -11,6 +11,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
   const id = mixed ? 'MIVA-SYNTHETIC-LINKED' : 'MIVA-SYNTHETIC-COD';
   const ttn = '20450000000011';
   const registerId = 'c3798eba-1e60-4570-9071-5a1a8956bb84';
+  const fiscalNumber = '4999000002';
   const projectId = 'fe422c47-cfe7-431e-8465-42ecf950c901';
   const shiftId = '7691d783-57d5-4db4-bf9f-677b0569981d';
   const relationId = 'server-unique-173';
@@ -26,7 +27,8 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     TELEGRAM_OPERATOR_CHAT_IDS: '42,99', MIVA_MONOBANK_OPERATOR_CHAT_IDS: '42,99',
     NOVA_POSHTA_API_KEY: 'synthetic-carrier-key', MIVA_CHECKBOX_DELIVERY_PILOT: mixed ? undefined : `${id}@${new Date(Date.now() - 10_000).toISOString()}`,
     MIVA_CHECKBOX_LINKED_START_AT: mixed ? new Date(Date.now() - 10_000).toISOString() : undefined,
-    MIVA_CHECKBOX_DELIVERY_CASH_REGISTER_ID: registerId, MIVA_CHECKBOX_DELIVERY_TAX_CODE: '8',
+    MIVA_CHECKBOX_DELIVERY_CASH_REGISTER_ID: mixed ? undefined : registerId, MIVA_CHECKBOX_DELIVERY_TAX_CODE: '8',
+    MIVA_CHECKBOX_LINKED_FISCAL_REGISTER: mixed ? fiscalNumber : undefined,
     CHECKBOX_CASHIER_PIN: '654321', CHECKBOX_LICENSE_KEY: 'synthetic-cashier-license', NETLIFY_BLOBS_CONTEXT: undefined };
   const previous = Object.fromEntries(Object.keys(settings).map(name => [name, process.env[name]]));
   for (const [name, value] of Object.entries(settings)) {
@@ -93,7 +95,8 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     }
     assert.equal(url.hostname, 'api.checkbox.ua', 'no other vendor egress');
     outbound.push(url.pathname);
-    if (url.pathname === '/api/v1/cash-registers/info') return Response.json({ id: registerId, is_test: false, has_shift: true });
+    if (url.pathname === '/api/v1/cash-registers/info') return Response.json({ id: registerId,
+      fiscal_number: fiscalNumber, is_test: false, has_shift: true });
     if (url.pathname === '/api/v1/cashier/signinPinCode') return Response.json({ access_token: 'synthetic.access.token' });
     if (mixed) {
       if (url.pathname === '/api/v1/cashier/shift') {

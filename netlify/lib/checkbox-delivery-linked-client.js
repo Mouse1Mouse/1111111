@@ -7,6 +7,7 @@ import { getCatalogProduct, matchOrderSummaryToCatalog } from './product-catalog
 // https://wiki.checkbox.ua/uk/api/np_eng#linking-a-waybill-ttn-to-a-cash-on-delivery-receipt
 const ORIGIN = 'https://api.checkbox.ua';
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu;
+const FISCAL_NUMBER = /^\d{10}$/u;
 const TTN = /^\d{14}$/u;
 const PHONE = /^\+?380\d{9}$/u;
 const EMAIL = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,63}$/iu;
@@ -150,7 +151,10 @@ async function readJson(response) {
 }
 
 function validConfig(config) {
-  return record(config) && uuid(config.cashRegisterId) && matches(config.cashierPin, /^\d{4,12}$/u) &&
+  return record(config) && (uuid(config.cashRegisterId) || matches(config.cashRegisterFiscalNumber, FISCAL_NUMBER)) &&
+    (config.cashRegisterId == null || uuid(config.cashRegisterId)) &&
+    (config.cashRegisterFiscalNumber == null || matches(config.cashRegisterFiscalNumber, FISCAL_NUMBER)) &&
+    matches(config.cashierPin, /^\d{4,12}$/u) &&
     matches(config.licenseKey, /^[A-Za-z0-9_.=+:/-]{8,180}$/u);
 }
 
@@ -212,7 +216,6 @@ async function run({
   if (!plan) return safe('invalid_project');
   if (step === 'project' && (advanceProof?.kind !== 'advance_confirmed' || uuid(advanceProof.receiptId) !== plan.receiptId ||
       !matches(advanceProof.relationId, OPAQUE) || !matches(advanceProof.fiscalCode, OPAQUE))) return safe('chain_unverified');
-  const registerId = uuid(config.cashRegisterId);
   const identity = { receiptId: plan.receiptId };
   const controller = new AbortController();
   const headers = {
@@ -246,7 +249,10 @@ async function run({
   };
   try {
     const register = (await request('/api/v1/cash-registers/info', 'GET', 200))?.data;
-    if (uuid(register?.id) !== registerId || register.is_test !== false) return safe(phase, identity);
+    const registerId = uuid(register?.id);
+    if (!registerId || register.is_test !== false ||
+        (config.cashRegisterId && registerId !== uuid(config.cashRegisterId)) ||
+        (config.cashRegisterFiscalNumber && register.fiscal_number !== config.cashRegisterFiscalNumber)) return safe(phase, identity);
     phase = 'auth_failed';
     const signedIn = await request('/api/v1/cashier/signinPinCode', 'POST', 200, { body: { pin_code: config.cashierPin } });
     const token = signedIn?.data?.access_token;
