@@ -4,7 +4,7 @@ import { exactKopecks } from './exact-kopecks.js';
 import { ORDER_STATUSES, markPrepaymentReceived } from './order-core.js';
 import {
   buildCheckboxLinkedDeliveryPlan, createCheckboxAdvanceReceipt, createCheckboxLinkedDeliveryProject,
-  readCheckboxAdvanceReceipt
+  readCheckboxAdvanceReceipt, verifyLinkedCheckoutRegister
 } from './checkbox-delivery-linked-client.js';
 import { checkboxDeliveryAdvanceId, createCheckboxDeliveryLinkedAttemptStore } from './checkbox-delivery-linked-attempt.js';
 
@@ -94,6 +94,12 @@ export function acceptLinkedCheckoutAdvance(order, shipment, { operatorAuthorize
   const acceptedOrder = order.prepaymentReceivedAt ? order
     : markPrepaymentReceived(order, expected.prepaymentKopecks / 100, new Date(options.now ?? Date.now()).toISOString());
   return { order: acceptedOrder, preview: expected };
+}
+
+export async function checkLinkedCheckoutBeforeWaybill(accepted, { env = process.env, now = Date.now() } = {}) {
+  const selected = rollout(env, now);
+  if (!selected || accepted?.preview.start !== selected.start) return safe('not_configured');
+  return verifyLinkedCheckoutRegister({ config: selected.config, timeoutMs: 4400 });
 }
 
 export function holdsLinkedCheckboxReceipt(order) {

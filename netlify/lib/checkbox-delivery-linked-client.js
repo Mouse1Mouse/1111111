@@ -212,11 +212,15 @@ async function run({
   if (!validConfig(config) || typeof fetchImpl !== 'function' || typeof beforeCreate !== 'function' ||
       !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 12000) return safe('not_configured');
   let plan;
-  try { plan = copyPlan(input); } catch {}
-  if (!plan) return safe('invalid_project');
+  if (step === 'preflight') {
+    if (!validTax(config.taxCode)) return safe('tax_unverified');
+  } else {
+    try { plan = copyPlan(input); } catch {}
+    if (!plan) return safe('invalid_project');
+  }
   if (step === 'project' && (advanceProof?.kind !== 'advance_confirmed' || uuid(advanceProof.receiptId) !== plan.receiptId ||
       !matches(advanceProof.relationId, OPAQUE) || !matches(advanceProof.fiscalCode, OPAQUE))) return safe('chain_unverified');
-  const identity = { receiptId: plan.receiptId };
+  const identity = plan ? { receiptId: plan.receiptId } : undefined;
   const controller = new AbortController();
   const headers = {
     accept: 'application/json', 'content-type': 'application/json',
@@ -258,14 +262,16 @@ async function run({
     const token = signedIn?.data?.access_token;
     if (!matches(token, /^[A-Za-z0-9_.-]{16,8192}$/u)) return safe(phase, identity);
 
-    if (step === 'advance') {
+    if (step === 'advance' || step === 'preflight') {
       phase = 'shift_unverified';
       const shift = (await request('/api/v1/cashier/shift', 'GET', 200, { token }))?.data;
       const shiftId = uuid(shift?.id);
       if (register.has_shift !== true || !shiftId || shift.status !== 'OPENED' || shift.closed_at != null ||
           uuid(shift.cash_register?.id) !== registerId || shift.cash_register.active !== true) return safe(phase, identity);
       phase = 'tax_unverified';
-      if (!Array.isArray(shift.taxes) || shift.taxes.filter(tax => tax?.code === plan.taxCode).length !== 1) return safe(phase, identity);
+      const taxCode = step === 'preflight' ? config.taxCode : plan.taxCode;
+      if (!Array.isArray(shift.taxes) || shift.taxes.filter(tax => tax?.code === taxCode).length !== 1) return safe(phase, identity);
+      if (step === 'preflight') return safe('register_ready');
       const response = await request('/api/v1/prepayment-receipts', 'POST', 201, { body: plan.advanceBody, token, write: true });
       return phase === 'outcome_unknown' ? receiptProof(response?.data, plan, registerId, shiftId) : safe(phase, identity);
     }
@@ -323,6 +329,8 @@ async function run({
 
 /** Caller must already durably claim this deterministic receipt UUID. Never retry a write. */
 export const createCheckboxAdvanceReceipt = options => run(options, 'advance');
+/** Before reserving any money-related operation, confirm the approved register, shift and tax. */
+export const verifyLinkedCheckoutRegister = options => run(options, 'preflight');
 /** One read-only check by default; optional finite polling uses the same auth and deadline. */
 export const readCheckboxAdvanceReceipt = options => run(options, 'read');
 /** Caller must separately claim the linked project for this exact TTN. */

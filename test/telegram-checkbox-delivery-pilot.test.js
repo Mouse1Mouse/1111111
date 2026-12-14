@@ -6,7 +6,7 @@ import { checkboxDeliveryAdvanceId } from '../netlify/lib/checkbox-delivery-link
 import { linkedCheckoutPreview } from '../netlify/lib/checkbox-delivery-linked.js';
 
 async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongChain = false, callback,
-  stale = false, mutateDuringCarrier = false, createdBeforeCutover = false } = {}) {
+  stale = false, mutateDuringCarrier = false, createdBeforeCutover = false, closedShift = false } = {}) {
   const mixed = mode === 'linked';
   const id = mixed ? 'MIVA-SYNTHETIC-LINKED' : 'MIVA-SYNTHETIC-COD';
   const ttn = '20450000000011';
@@ -96,12 +96,12 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     assert.equal(url.hostname, 'api.checkbox.ua', 'no other vendor egress');
     outbound.push(url.pathname);
     if (url.pathname === '/api/v1/cash-registers/info') return Response.json({ id: registerId,
-      fiscal_number: fiscalNumber, is_test: false, has_shift: true });
+      fiscal_number: fiscalNumber, is_test: false, has_shift: !closedShift });
     if (url.pathname === '/api/v1/cashier/signinPinCode') return Response.json({ access_token: 'synthetic.access.token' });
     if (mixed) {
       if (url.pathname === '/api/v1/cashier/shift') {
         return Response.json({ id: shiftId, cash_register: { id: registerId, active: true },
-          status: 'OPENED', taxes: [{ code: 8 }] });
+          status: closedShift ? 'CLOSED' : 'OPENED', taxes: [{ code: 8 }] });
       }
       if (url.pathname === '/api/v1/prepayment-receipts') {
         assert.equal(method, 'POST');
@@ -244,10 +244,19 @@ test('a stale callback for the same card cannot attest the current mixed payment
 test('a concurrent canonical card edit after carrier POS creation suppresses fiscal calls and preserves the edit', () => checkoutFixture({
   mode: 'linked', mutateDuringCarrier: true, callback: async ({ click, messages, outbound, data, orderKey, attemptKey }) => {
     assert.equal((await click('np_create')).statusCode, 200);
-    assert.deepEqual(outbound, ['waybill']);
+    assert.deepEqual(outbound, ['/api/v1/cash-registers/info', '/api/v1/cashier/signinPinCode', '/api/v1/cashier/shift', 'waybill']);
     assert.equal(data.has(attemptKey), false);
     assert.equal(JSON.parse(data.get(orderKey).text).city, 'ConcurrentEdit');
     assert.match(messages.at(-1).text, /Не створюйте другу ТТН/u);
+  }
+}));
+
+test('a closed production shift is reported before creating a waybill or consuming the fiscal journal', () => checkoutFixture({
+  mode: 'linked', closedShift: true, callback: async ({ click, outbound, messages, data, attemptKey }) => {
+    assert.equal((await click('np_create')).statusCode, 200);
+    assert.deepEqual(outbound, ['/api/v1/cash-registers/info', '/api/v1/cashier/signinPinCode', '/api/v1/cashier/shift']);
+    assert.match(messages.at(-1).text, /ТТН не створено.*відкриту зміну/u);
+    assert.equal(data.has(attemptKey), false);
   }
 }));
 

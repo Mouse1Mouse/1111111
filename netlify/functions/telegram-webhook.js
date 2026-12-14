@@ -50,7 +50,7 @@ import {
 } from '../lib/checkbox-delivery-pilot.js';
 import { createCheckboxDeliveryAttemptStore } from '../lib/checkbox-delivery-attempt.js';
 import {
-  acceptLinkedCheckoutAdvance, eligibleLinkedCheckout, holdsLinkedCheckboxReceipt, linkedCheckoutNotice,
+  acceptLinkedCheckoutAdvance, checkLinkedCheckoutBeforeWaybill, eligibleLinkedCheckout, holdsLinkedCheckboxReceipt, linkedCheckoutNotice,
   linkedCheckoutPreview, planLinkedCheckout, registerLinkedCheckout
 } from '../lib/checkbox-delivery-linked.js';
 import {
@@ -2627,6 +2627,15 @@ async function handleCallback(bot, callback, lambdaEvent) {
         }
         checkoutEtag = fresh.etag;
         shippingOrder = checkout.order;
+        const readiness = await checkLinkedCheckoutBeforeWaybill(checkout);
+        if (readiness.kind !== 'register_ready') {
+          try { await releaseAction('create-ttn', id); } catch {}
+          await replaceOrSendMessage(bot, chatId, messageId,
+            `ТТН не створено. ${linkedCheckoutNotice(readiness)}${readiness.kind === 'shift_unverified'
+              ? '\nВідкрийте звичайну зміну в робочій касі Checkbox, тоді відкрийте створення ТТН ще раз.' : ''}`,
+            { reply_markup: buttons(order) });
+          return;
+        }
       }
       const waybill = await createNovaPoshtaWaybill(shipment);
       createdWaybill = waybill;
