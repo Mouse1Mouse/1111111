@@ -46,6 +46,10 @@ import {
 } from '../lib/checkbox-readiness-preview.js';
 import { buildNewCheckboxDeliveryPreview, formatNewCheckboxDeliveryPreview } from '../lib/checkbox-delivery-preview.js';
 import {
+  checkboxDeliveryPilotNotice, holdsManualCheckboxReceipt, planCheckboxDeliveryPilot, registerPreparedCheckboxDelivery
+} from '../lib/checkbox-delivery-pilot.js';
+import { createCheckboxDeliveryAttemptStore } from '../lib/checkbox-delivery-attempt.js';
+import {
   confirmFiscalReceiptCatalog,
   formatFiscalReceiptDraftHtml,
   prepareFiscalReceiptDraft
@@ -695,8 +699,11 @@ function orderButtons(order, { bankCard = false } = {}) {
       order.status === ORDER_STATUSES.AWAITING_NOVAPAY && readinessCallback) {
     rows.push([{ text: '🔎 Перевірити картку для Checkbox', callback_data: readinessCallback }]);
   }
-  if (order.status === ORDER_STATUSES.READY_FOR_RECEIPT) {
+  if (order.status === ORDER_STATUSES.READY_FOR_RECEIPT && !holdsManualCheckboxReceipt(order)) {
     rows.push([{ text: '🧾 Перевірити чернетку CheckBox', callback_data: `fiscal_preview:${order.id}` }]);
+  }
+  if (holdsManualCheckboxReceipt(order)) {
+    rows.push([{ text: '🔎 Стан проєкту Checkbox Delivery', callback_data: `cb_ettn_status:${order.id}` }]);
   }
   if (!order.ttn && ![ORDER_STATUSES.CLOSED, ORDER_STATUSES.CANCELLED, ORDER_STATUSES.RECEIPT_DONE].includes(order.status)) {
     rows.push([{ text: '✏️ Редагувати замовлення', callback_data: `order_edit:${order.id}` }]);
@@ -1581,6 +1588,11 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent, optio
     }
     const order = await getOrder(session.orderId, lambdaEvent, options);
     if (!order) throw new Error('Order not found');
+    if (holdsManualCheckboxReceipt(order)) {
+      await clearSession(chatId);
+      await bot.sendMessage(chatId, '⚠️ Для цієї ТТН передбачено Checkbox Delivery. Не замінюйте її до перевірки проєкту в Checkbox.');
+      return;
+    }
     const updated = prepareFiscalReceiptDraft(attachTtn(order, text));
     await saveOrder(updated);
     await clearSession(chatId);
@@ -1592,6 +1604,11 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent, optio
   if (session.mode === 'await_receipt') {
     const order = await getOrder(session.orderId, lambdaEvent, options);
     if (!order) throw new Error('Order not found');
+    if (holdsManualCheckboxReceipt(order)) {
+      await clearSession(chatId);
+      await bot.sendMessage(chatId, '⚠️ Для цієї ТТН передбачено Checkbox Delivery. Спочатку звірте результат у Checkbox.');
+      return;
+    }
     const updated = markReceiptDone(order, text);
     await saveOrder(updated);
     await clearSession(chatId);
@@ -1708,7 +1725,8 @@ async function showOrder(bot, chatId, id, lambdaEvent, options) {
     await bot.sendMessage(chatId, `Замовлення <b>${escapeHtml(cleanText(id, 40))}</b> не знайдено.`);
     return;
   }
-  await sendOrder(bot, chatId, order, order.status === ORDER_STATUSES.READY_FOR_RECEIPT, options);
+  await sendOrder(bot, chatId, order,
+    order.status === ORDER_STATUSES.READY_FOR_RECEIPT && !holdsManualCheckboxReceipt(order), options);
 }
 
 async function handleMessage(bot, message, lambdaEvent) {
@@ -2215,6 +2233,19 @@ async function handleCallback(bot, callback, lambdaEvent) {
     return;
   }
 
+  if (action === 'cb_ettn_status') {
+    if (callbackParts.length !== 2 || !isPrivateBankOperator(cardOperator) || !holdsManualCheckboxReceipt(order)) return;
+    const attempt = await createCheckboxDeliveryAttemptStore({ lambdaEvent }).read(order.ttn);
+    const state = attempt.kind === 'record' && attempt.record.orderId === order.id && attempt.record.state === 'created'
+      ? 'created' : attempt.kind === 'absent' ? 'claim_unverified' : 'outcome_unknown';
+    await bot.sendMessage(chatId, checkboxDeliveryPilotNotice({ kind: state }));
+    return;
+  }
+  if (holdsManualCheckboxReceipt(order) && ['fiscal_preview', 'fiscal_confirm', 'receipt', 'ttn'].includes(action)) {
+    await bot.sendMessage(chatId, '⚠️ Для цієї ТТН передбачено Checkbox Delivery. Спочатку звірте її в «Доставка», щоб не оформити другий чек.');
+    return;
+  }
+
   if (action === 'cb_rd') {
     if (order.id !== id) {
       await bot.sendMessage(chatId, '⚠️ Дані картки не вдалося надійно зіставити із замовленням. Ця перевірка не створює чек.', {
@@ -2539,6 +2570,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
       return;
     }
     let createdWaybill = null;
+    let checkboxPilot = null;
     try {
       const waybill = await createNovaPoshtaWaybill(shipment);
       createdWaybill = waybill;
@@ -2559,6 +2591,14 @@ async function handleCallback(bot, callback, lambdaEvent) {
         // A preview can never block saving a waybill that has already been created.
       }
       if (deliveryPreview) updated.checkboxDeliveryPreview = deliveryPreview;
+      let pilot = { kind: 'not_selected' };
+      try {
+        pilot = planCheckboxDeliveryPilot({ previousOrder: order, order: updated, shipment, waybill,
+          operatorAuthorized: isPrivateBankOperator(cardOperator) });
+      } catch {
+        // A Checkbox preflight failure must not block preserving the carrier TTN.
+      }
+      if (pilot.kind === 'prepared') updated.checkboxDeliveryIntent = pilot.intent;
       await saveOrder(updated);
       await completeAction('create-ttn', id, { ttn: waybill.ttn, ref: waybill.ref });
       await clearSession(chatId);
@@ -2568,12 +2608,15 @@ async function handleCallback(bot, callback, lambdaEvent) {
         waybill.estimatedDeliveryDate ? `Орієнтовна доставка: <b>${escapeHtml(waybill.estimatedDeliveryDate)}</b>` : '',
         'Натисніть кнопку етикетки нижче, щоб отримати PDF зі штрихкодом.',
         '',
-        deliveryPreview ? formatNewCheckboxDeliveryPreview(deliveryPreview) : Number(updated.codAmount) > 0
-          ? '⚠️ Checkbox Delivery: картку та післяплату не вдалося надійно звірити. У Checkbox нічого не надсилали.'
-          : '',
+        pilot.kind === 'prepared' ? '⏳ Окремо створюю проєкт Checkbox Delivery для цієї ТТН.'
+          : deliveryPreview ? formatNewCheckboxDeliveryPreview(deliveryPreview) : Number(updated.codAmount) > 0
+            ? '⚠️ Checkbox Delivery: картку та післяплату не вдалося надійно звірити. У Checkbox нічого не надсилали.'
+            : '',
+        pilot.kind === 'prepared' ? '' : checkboxDeliveryPilotNotice(pilot),
         '',
         formatOrderHtml(updated)
       ].filter(Boolean).join('\n'), { reply_markup: buttons(updated) });
+      if (pilot.kind === 'prepared') checkboxPilot = pilot;
     } catch (error) {
       try {
         await logBotError(chatId, 'nova_poshta', error, order, { shipmentDescription: shipment?.description });
@@ -2600,6 +2643,23 @@ async function handleCallback(bot, callback, lambdaEvent) {
           : '⚠️ Результат створення ТТН невідомий. Не повторюйте створення: перевірте накладні в кабінеті Нової пошти. Якщо ТТН уже є, звірте отримувача, замовлення, суму і час створення та введіть її вручну; якщо немає — уточніть результат у підтримки Нової пошти.',
         { reply_markup: { inline_keyboard: [[{ text: '✍️ Ввести ТТН вручну', callback_data: `ttn:${id}` }]] } }
       );
+    }
+    if (checkboxPilot) {
+      // Payment project status is independent of waybill creation. Never run
+      // this from an old callback, after a failed save, or in the TTN catch.
+      let result;
+      try {
+        result = await registerPreparedCheckboxDelivery({ plan: checkboxPilot, lambdaEvent,
+          readOrder: async orderId => {
+            // Explicit Netlify event identity uses the signed, uncached
+            // read path; the default Lambda blob edge can be stale.
+            const snapshot = await createMonobankPrepaymentStore({ lambdaEvent }).readOrder(orderId);
+            return snapshot.kind === 'found' ? snapshot.order : null;
+          } });
+      } catch {
+        result = { kind: 'outcome_unknown' };
+      }
+      await bot.sendMessage(chatId, checkboxDeliveryPilotNotice(result));
     }
     return;
   }
@@ -2729,18 +2789,22 @@ async function handleCallback(bot, callback, lambdaEvent) {
       return;
     }
     const settlement = calculateNovaPaySettlement(order.codAmount);
-    const updated = prepareFiscalReceiptDraft(markNovaPayReceived(order, {
+    const recorded = markNovaPayReceived(order, {
       ...settlement,
       ttn: order.ttn,
       settledAt: new Date().toISOString()
-    }));
+    });
+    const heldForDelivery = holdsManualCheckboxReceipt(recorded);
+    const updated = heldForDelivery ? recorded : prepareFiscalReceiptDraft(recorded);
     await saveOrder(updated);
     await bot.sendMessage(chatId, [
       '✅ Зарахування позначено в боті вручну. Бот не перевіряв його в NovaPay.',
       `Розрахункова післяплата: ${money(settlement.grossAmount)}, комісія: ${money(settlement.feeAmount)}, очікуване зарахування: ${money(settlement.netAmount)}.`,
-      'Сформовано локальну чернетку на повну суму продажу. Це не фіскальний чек і не підтвердження його створення в Checkbox.'
+      heldForDelivery
+        ? 'Чернетку не створювали: спочатку звірте результат для цієї ТТН у Checkbox Delivery.'
+        : 'Сформовано локальну чернетку на повну суму продажу. Це не фіскальний чек і не підтвердження його створення в Checkbox.'
     ].join('\n'));
-    await sendOrder(bot, chatId, updated, true, cardOptions);
+    await sendOrder(bot, chatId, updated, !heldForDelivery, cardOptions);
     return;
   }
   if (action === 'fiscal_preview') {
@@ -2791,7 +2855,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
   }
   if (action === 'fiscal_back') {
     await replaceOrSendMessage(bot, chatId, callback.message?.message_id, formatOrderHtml(order, {
-      receiptInstructions: true
+      receiptInstructions: !holdsManualCheckboxReceipt(order)
     }), {
       reply_markup: buttons(order)
     });

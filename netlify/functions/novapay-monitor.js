@@ -1,5 +1,6 @@
 import { prepareFiscalReceiptDraft } from '../lib/fiscal-receipt.js';
 import { markNovaPayReceived, ORDER_STATUSES, escapeHtml } from '../lib/order-core.js';
+import { holdsManualCheckboxReceipt } from '../lib/checkbox-delivery-pilot.js';
 import {
   fetchNovaPayPayments,
   findNovaPayPaymentForOrder
@@ -373,7 +374,7 @@ export async function runNovaPayMonitor(event) {
         // duplicate cheque after the automatic final receipt.
         if (isCheckboxDeliveryManaged(updated)) {
           updated = recordCheckboxDeliverySettlement(updated, payment);
-        } else {
+        } else if (!holdsManualCheckboxReceipt(updated)) {
           updated = prepareFiscalReceiptDraft(updated);
         }
         await saveOrder(updated);
@@ -394,9 +395,9 @@ export async function runNovaPayMonitor(event) {
         order.status === ORDER_STATUSES.READY_FOR_RECEIPT &&
         order.novaPayReceivedAt &&
         !order.receiptNumber &&
-        !isCheckboxDeliveryManaged(order)
+        !isCheckboxDeliveryManaged(order) && !holdsManualCheckboxReceipt(order)
       )),
-      ...matched.filter((order) => !isCheckboxDeliveryManaged(order))
+      ...matched.filter((order) => !isCheckboxDeliveryManaged(order) && !holdsManualCheckboxReceipt(order))
     ];
     const uniqueReady = [...new Map(ready.map((order) => [order.id, order])).values()];
     const bot = telegramClient(process.env.TELEGRAM_BOT_TOKEN);
