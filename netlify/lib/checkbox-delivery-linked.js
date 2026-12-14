@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { buildNewCheckboxDeliveryPreview } from './checkbox-delivery-preview.js';
 import { exactKopecks } from './exact-kopecks.js';
+import { kyivClock, kyivDay } from './fiscal-shift.js';
+import { claimLinkedShiftOpen } from './nova-poshta-claim.js';
 import { ORDER_STATUSES, markPrepaymentReceived } from './order-core.js';
 import {
   buildCheckboxLinkedDeliveryPlan, createCheckboxAdvanceReceipt, createCheckboxLinkedDeliveryProject,
@@ -16,6 +18,31 @@ const ORDER_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/u;
 const SHA256 = /^[a-f0-9]{64}$/u;
 const safe = kind => ({ kind });
 const operatorStatuses = new Set([ORDER_STATUSES.READY_TO_SHIP, ORDER_STATUSES.AWAITING_PREPAYMENT]);
+const SHIFT_NAMESPACE = Buffer.from('4683e38a497852808a9b8cb6b5b07701', 'hex');
+
+export function linkedRegisterShiftKey(registerRef, now) {
+  if ((!FISCAL_NUMBER.test(registerRef ?? '') && !UUID.test(registerRef ?? '')) || !Number.isFinite(now)) return null;
+  const day = kyivDay(now);
+  const claimKey = `${registerRef.toLowerCase()}-${day}`;
+  const bytes = createHash('sha1').update(SHIFT_NAMESPACE).update(claimKey, 'utf8').digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 15) | 80;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const value = bytes.toString('hex');
+  return { claimKey, day, shiftId: `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20)}` };
+}
+
+// Let Checkbox own the daily 23:30 Kyiv close. Don't start a competing
+// opening or advance in that window. Already fiscalized advances may still
+// have their deferred project linked (not a new fiscal operation).
+function closeWindow(now, fromMinute = 25) {
+  const { hour, minute } = kyivClock(now);
+  return (hour === 23 && minute >= fromMinute) || (hour === 0 && minute < 5);
+}
+
+function fiscalDayMatches(openedAt, current) {
+  const parsed = typeof openedAt === 'string' && /(?:Z|[+-]\d{2}:\d{2})$/u.test(openedAt) ? Date.parse(openedAt) : NaN;
+  return Number.isFinite(parsed) && parsed <= current + 20_000 && kyivDay(parsed) === kyivDay(current);
+}
 
 function dateMs(value) {
   const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
@@ -96,10 +123,40 @@ export function acceptLinkedCheckoutAdvance(order, shipment, { operatorAuthorize
   return { order: acceptedOrder, preview: expected };
 }
 
-export async function checkLinkedCheckoutBeforeWaybill(accepted, { env = process.env, now = Date.now() } = {}) {
-  const selected = rollout(env, now);
-  if (!selected || accepted?.preview.start !== selected.start) return safe('not_configured');
-  return verifyLinkedCheckoutRegister({ config: selected.config, timeoutMs: 4400 });
+export async function checkLinkedCheckoutBeforeWaybill(accepted, {
+  env = process.env, now = Date.now, claim = claimLinkedShiftOpen, verify = verifyLinkedCheckoutRegister
+} = {}) {
+  const selected = rollout(env, now());
+  if (!selected || accepted?.preview?.start !== selected.start) return safe('not_configured');
+  if (env.MIVA_CHECKBOX_LINKED_AUTO_OPEN !== 'enabled') return verify({ config: selected.config, timeoutMs: 4400 });
+  const start = now();
+  if (closeWindow(start)) return safe('shift_closing_window');
+  const shift = linkedRegisterShiftKey(selected.registerRef, start);
+  if (!shift) return safe('not_configured');
+  const gate = () => {
+    const time = now();
+    const current = rollout(env, time);
+    return env.MIVA_CHECKBOX_LINKED_AUTO_OPEN === 'enabled' && !closeWindow(time) && kyivDay(time) === shift.day &&
+      current?.start === selected.start && current.registerRef === selected.registerRef && current.taxCode === selected.taxCode &&
+      current.config.licenseKey === selected.config.licenseKey && current.config.cashierPin === selected.config.cashierPin &&
+      current.config.cashRegisterId === selected.config.cashRegisterId;
+  };
+  const result = await verify({ config: selected.config, timeoutMs: 8000, autoOpen: {
+    shiftId: shift.shiftId,
+    acceptExistingOpenedAt: openedAt => fiscalDayMatches(openedAt, now()),
+    acceptOpenedAt: openedAt => {
+      const observed = typeof openedAt === 'string' ? Date.parse(openedAt) : NaN;
+      const at = now();
+      return fiscalDayMatches(openedAt, at) && observed >= start - 60_000 && kyivDay(observed) === shift.day;
+    },
+    beforeOpen: async () => {
+      if (!gate()) return false;
+      try { return (await claim(shift.claimKey))?.kind === 'claimed' && gate(); }
+      catch { return false; }
+    }
+  } });
+  if (result?.kind === 'register_ready' && !gate()) return safe(closeWindow(now()) ? 'shift_closing_window' : 'not_configured');
+  return result;
 }
 
 export function holdsLinkedCheckboxReceipt(order) {
@@ -175,8 +232,15 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent 
   const base = { plan, config: selected.config, beforeCreate, timeoutMs: 5500 };
 
   let advance;
-  try { advance = await sendAdvance(base); } catch { return safe('advance_unknown'); }
-  if (['not_configured', 'invalid_project', 'invalid_plan', 'register_unverified', 'auth_failed', 'shift_unverified', 'tax_unverified', 'not_sent'].includes(advance?.kind)) {
+  try { advance = await sendAdvance({ ...base,
+    acceptShiftOpenedAt: env.MIVA_CHECKBOX_LINKED_AUTO_OPEN === 'enabled' ? openedAt => fiscalDayMatches(openedAt, now()) : undefined,
+    // Complete a checkout started before 23:25, but do not begin an advance
+    // as the 23:30 auto-close approaches. The deferred link can still finish.
+    beforeCreate: async () => await beforeCreate() &&
+      (env.MIVA_CHECKBOX_LINKED_AUTO_OPEN !== 'enabled' || !closeWindow(now(), 29))
+  }); }
+  catch { return safe('advance_unknown'); }
+  if (['not_configured', 'invalid_project', 'invalid_plan', 'register_unverified', 'auth_failed', 'shift_unverified', 'shift_stale', 'tax_unverified', 'not_sent'].includes(advance?.kind)) {
     return safe(advance.kind);
   }
   if (advance?.kind === 'advance_pending' && advance.receiptId === plan.receiptId) {
@@ -223,6 +287,12 @@ const MESSAGES = {
   invalid_plan: 'Дані чека некоректні. Чек не запитували.',
   register_unverified: 'Checkbox не підтвердив потрібну робочу касу. Чек не запитували.',
   shift_unverified: 'Checkbox не підтвердив відкриту зміну на потрібній касі. Чек не запитували.',
+  shift_closing_window: 'Checkbox закриває денну зміну. Спробуйте після 00:05 за Києвом.',
+  shift_stale: 'Checkbox не підтвердив зміну поточного дня. Перевірте, чи закрилася попередня зміна; чек не запитували.',
+  shift_open_not_sent: 'Відкриття зміни вже запитували або не підтверджено захист від повтору. Перевірте стан каси в Checkbox.',
+  shift_open_pending: 'Checkbox ще не підтвердив відкриття зміни. Повторний запит на відкриття не надсилали.',
+  shift_open_unverified: 'Не вдалося підтвердити відкриття зміни. Перевірте касу в Checkbox; запит не повторювали.',
+  shift_open_failed: 'Checkbox не відкрив зміну. Перевірте підпис касира та стан робочої каси. Запит не повторювали.',
   tax_unverified: 'На відкритій зміні не підтверджено налаштовану податкову ставку. Чек не запитували.',
   auth_failed: 'Checkbox не підтвердив вхід касира. Чек не запитували.',
   not_sent: 'Налаштування змінилися до запиту. Чек не запитували.',

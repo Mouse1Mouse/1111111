@@ -9,9 +9,11 @@ const STORE = 'miva-instagram-orders';
 const ID = /^[A-Za-z0-9_.:-]{1,160}$/;
 const failure = () => Object.freeze({ kind: 'claim_unverified' });
 
-export function createWaybillClaim({ fetchImpl, storeFactory = getStore, timeoutMs = 4000 } = {}) {
+export function createWaybillClaim({ fetchImpl, storeFactory = getStore, timeoutMs = 4000,
+  namespace = 'create-ttn' } = {}) {
   return async function claimWaybill(orderId) {
     if (typeof orderId !== 'string' || !ID.test(orderId) || (fetchImpl !== undefined && typeof fetchImpl !== 'function') ||
+        !['create-ttn', 'checkbox-linked-open-shift'].includes(namespace) ||
         typeof storeFactory !== 'function' || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10000) return failure();
     let failureObserved = false;
     const strictFetch = async (input, init = {}) => {
@@ -60,7 +62,7 @@ export function createWaybillClaim({ fetchImpl, storeFactory = getStore, timeout
     try {
       const store = storeFactory({ name: STORE, fetch: strictFetch });
       const value = { state: 'processing', startedAt: new Date().toISOString() };
-      const result = await store.set(`actions/create-ttn/${orderId}.json`, JSON.stringify(value), {
+      const result = await store.set(`actions/${namespace}/${orderId}.json`, JSON.stringify(value), {
         onlyIfNew: true, metadata: { contentType: 'application/json' }
       });
       if (failureObserved) return failure();
@@ -72,3 +74,6 @@ export function createWaybillClaim({ fetchImpl, storeFactory = getStore, timeout
 }
 
 export const claimWaybillAction = createWaybillClaim();
+// Reuse the same bounded conditional-write transport. Separate namespace and
+// register/day identity; an ambiguous open never releases this claim.
+export const claimLinkedShiftOpen = createWaybillClaim({ namespace: 'checkbox-linked-open-shift', timeoutMs: 1800 });

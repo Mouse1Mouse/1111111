@@ -4,7 +4,8 @@ import {
   buildCheckboxLinkedDeliveryPlan as build,
   createCheckboxAdvanceReceipt as advance,
   readCheckboxAdvanceReceipt as read,
-  createCheckboxLinkedDeliveryProject as link
+  createCheckboxLinkedDeliveryProject as link,
+  verifyLinkedCheckoutRegister as checkRegister
 } from '../netlify/lib/checkbox-delivery-linked-client.js';
 
 const receiptId = 'c3798eba-1e60-4570-9071-5a1a8956bb84';
@@ -17,6 +18,7 @@ const fiscalCode = '1112367514';
 const timestamp = '2026-12-14T20:11:00.000Z';
 const token = 'synthetic.jwt.long-enough';
 const config = { cashRegisterId: registerId, cashierPin: '456709', licenseKey: 'example-license-only' };
+const registerFiscalNumber = '1234567890';
 
 const order = {
   source: 'instagram', status: 'awaiting_novapay', prepaymentSource: 'monobank_iban', prepaymentReceivedAt: timestamp,
@@ -45,6 +47,10 @@ const project = {
 };
 const paths = {
   register: '/api/v1/cash-registers/info',
+  detailedRegister: `/api/v1/cash-registers/${registerId}`,
+  registerShifts: '/api/v1/cash-registers/shifts',
+  cashierShiftsOrOpen: '/api/v1/shifts',
+  exactShift: `/api/v1/shifts/${shiftId}`,
   login: '/api/v1/cashier/signinPinCode',
   shift: '/api/v1/cashier/shift',
   advance: '/api/v1/prepayment-receipts',
@@ -66,16 +72,139 @@ function provider(overrides = {}) {
     ...overrides
   };
   return { calls, async fetch(url, request) {
-    const path = new URL(url).pathname;
-    assert.equal(new URL(url).origin, 'https://api.checkbox.ua');
+    const { pathname: path, search, origin } = new URL(url);
+    assert.equal(origin, 'https://api.checkbox.ua');
     assert.equal(request.redirect, 'error');
-    calls.push({ path, ...request, body: request.body && JSON.parse(request.body) });
+    calls.push({ path, search, ...request, body: request.body && JSON.parse(request.body) });
     assert.equal(typeof replies[path], 'function', 'unknown API call');
-    return replies[path]();
+    return replies[path](request);
   } };
 }
 const callPaths = fake => fake.calls.map(({ path }) => path);
 const execute = (fn, fake, overrides) => fn({ plan, config, fetchImpl: fake.fetch, ...overrides });
+
+const openingRegister = { ...register, has_shift: false, fiscal_number: registerFiscalNumber, offline_mode: false, stay_offline: false };
+const openingDetails = { ...openingRegister, active: true };
+const openProof = { ...shift, cash_register: { ...shift.cash_register, fiscal_number: registerFiscalNumber },
+  opened_at: timestamp, closed_at: null };
+const pendingOpen = { ...openProof, status: 'OPENING', opened_at: null };
+const emptyShiftPage = { meta: { limit: 1, offset: 0 }, results: [] };
+const proofConfig = { ...config, taxCode: 8 };
+const autoOpen = { shiftId, beforeOpen: () => true, acceptOpenedAt: date => date === timestamp };
+const openingWrites = fake => fake.calls.filter(call => call.path === paths.cashierShiftsOrOpen && call.method === 'POST');
+const executeOpening = (fake, overrides) => execute(checkRegister, fake, { config: proofConfig, autoOpen, ...overrides });
+
+function openingProvider(overrides = {}) {
+  return provider({
+    [paths.register]: () => Response.json(openingRegister),
+    [paths.detailedRegister]: () => Response.json(openingDetails),
+    [paths.registerShifts]: () => Response.json(emptyShiftPage),
+    [paths.cashierShiftsOrOpen]: request => request.method === 'GET'
+      ? Response.json(emptyShiftPage) : Response.json(pendingOpen, { status: 202 }),
+    [paths.exactShift]: () => Response.json(openProof),
+    [paths.shift]: () => Response.json(openProof),
+    ...overrides
+  });
+}
+
+test('new preflight opens only after online, active register and two authoritative empty counterparty shift lists', async () => {
+  const fake = openingProvider();
+  let claims = 0;
+  const gate = { ...autoOpen, beforeOpen: async () => { claims++; assert.equal(openingWrites(fake).length, 0); return true; } };
+  assert.deepEqual(await executeOpening(fake, { autoOpen: gate }), { kind: 'register_ready' });
+  assert.equal(claims, 1);
+  assert.deepEqual(callPaths(fake), [paths.register, paths.login, paths.detailedRegister,
+    paths.registerShifts, paths.cashierShiftsOrOpen, paths.cashierShiftsOrOpen, paths.exactShift, paths.shift]);
+  for (const index of [3, 4]) {
+    const query = new URLSearchParams(fake.calls[index].search);
+    assert.deepEqual(query.getAll('statuses'), ['CREATED', 'OPENING', 'OPENED', 'CLOSING']);
+    assert.equal(query.get('limit'), '1');
+  }
+  assert.equal(fake.calls[3].headers.Authorization, undefined);
+  assert.equal(fake.calls[4].headers.Authorization, `Bearer ${token}`);
+  assert.deepEqual(openingWrites(fake).map(call => call.body), [{ id: shiftId }]);
+  assert.equal(Object.keys(openingWrites(fake)[0].headers).some(name => name.toLowerCase() === 'x-device-id'), false);
+});
+
+test('no opening for legacy/already open, offline, unauthorized, malformed, in-flight, or unapproved preflight', async () => {
+  const already = provider();
+  assert.deepEqual(await executeOpening(already), { kind: 'register_ready' });
+  assert.deepEqual(callPaths(already), [paths.register, paths.login, paths.shift]);
+
+  let claims = 0;
+  for (const [responses, kind] of [
+    [{ [paths.register]: () => Response.json({ ...openingRegister, has_shift: null }) }, 'shift_unverified'],
+    [{ [paths.register]: () => Response.json({ ...openingRegister, offline_mode: undefined }) }, 'shift_unverified'],
+    [{ [paths.register]: () => Response.json({ ...openingRegister, stay_offline: true }) }, 'shift_unverified'],
+    [{ [paths.register]: () => Response.json({ ...openingRegister, is_test: true }) }, 'register_unverified'],
+    [{ [paths.login]: () => Response.json({}, { status: 401 }) }, 'auth_failed'],
+    [{ [paths.detailedRegister]: () => Response.json({ ...openingDetails, active: false }) }, 'shift_unverified'],
+    [{ [paths.detailedRegister]: () => Response.json({ ...openingDetails, is_test: true }) }, 'shift_unverified'],
+    [{ [paths.detailedRegister]: () => Response.json({ ...openingDetails, fiscal_number: '1111111111' }) }, 'shift_unverified'],
+    [{ [paths.registerShifts]: () => Response.json({ ...emptyShiftPage, results: [{ status: 'CLOSING' }] }) }, 'shift_unverified'],
+    [{ [paths.registerShifts]: () => Response.json({ results: [] }) }, 'shift_unverified'],
+    [{ [paths.registerShifts]: () => Response.json({}, { status: 429 }) }, 'shift_unverified'],
+    [{ [paths.cashierShiftsOrOpen]: () => Response.json({ ...emptyShiftPage, results: [{ status: 'OPENING' }] }) }, 'shift_unverified']
+  ]) {
+    const fake = openingProvider(responses);
+    const gate = { ...autoOpen, beforeOpen: () => { claims++; return true; } };
+    assert.deepEqual(await executeOpening(fake, { autoOpen: gate }), { kind });
+    assert.equal(openingWrites(fake).length, 0);
+  }
+  assert.equal(claims, 0);
+  const denied = openingProvider();
+  assert.deepEqual(await executeOpening(denied, { autoOpen: { ...autoOpen, beforeOpen: async () => false } }),
+    { kind: 'shift_open_not_sent' });
+  assert.equal(openingWrites(denied).length, 0);
+  const unconfigured = openingProvider();
+  assert.deepEqual(await executeOpening(unconfigured, { autoOpen: undefined }), { kind: 'shift_unverified' });
+  assert.deepEqual(callPaths(unconfigured), [paths.register, paths.login, paths.shift]);
+  const manualAdvance = openingProvider();
+  assert.deepEqual(await execute(advance, manualAdvance, { autoOpen }), { kind: 'shift_unverified', receiptId });
+  assert.deepEqual(callPaths(manualAdvance), [paths.register, paths.login, paths.shift]);
+  const delivery = openingProvider();
+  assert.deepEqual(await execute(link, delivery, { autoOpen, advanceProof: ready }),
+    { kind: 'created', projectId, ttn, receiptId, relationId });
+  assert.equal(openingWrites(delivery).length, 0);
+});
+
+test('no retry or ready proof for mismatched, closed, uncertain, stale, or tax-unverified new shifts', async () => {
+  for (const [responses, kind] of [
+    [{ [paths.exactShift]: () => Response.json({ ...openProof, id: projectId }) }, 'shift_open_unverified'],
+    [{ [paths.exactShift]: () => Response.json({ ...openProof, status: 'CLOSED' }) }, 'shift_open_failed'],
+    [{ [paths.exactShift]: () => Response.json({ ...openProof, taxes: [{ code: '8' }] }) }, 'tax_unverified'],
+    [{ [paths.exactShift]: () => Response.json({ ...openProof, opened_at: '2026-02-31T12:30:01Z' }) }, 'shift_open_unverified'],
+    [{ [paths.shift]: () => Response.json({ ...openProof, cash_register: { ...openProof.cash_register, id: projectId } }) }, 'shift_open_unverified'],
+    [{ [paths.shift]: () => Response.json({ ...openProof, opened_at: '2026-12-13T23:59:59Z' }) }, 'shift_open_unverified'],
+    [{ [paths.shift]: () => Response.json({}, { status: 401 }) }, 'shift_open_unverified'],
+    [{ [paths.exactShift]: () => Response.json(pendingOpen) }, 'shift_open_pending'],
+    [{ [paths.cashierShiftsOrOpen]: request => request.method === 'GET' ? Response.json(emptyShiftPage) :
+      Response.json({ message: 'synthetic secret provider detail' }, { status: 503 }) }, 'shift_open_unverified']
+  ]) {
+    const fake = openingProvider(responses);
+    assert.deepEqual(await executeOpening(fake), { kind });
+    assert.equal(openingWrites(fake).length, 1);
+    assert.equal(fake.calls.some(call => call.path === paths.advance), false);
+  }
+});
+
+test('enabled preflight and advance reject a stale or unproven previously opened shift without writes', async () => {
+  const gate = { ...autoOpen, acceptExistingOpenedAt: autoOpen.acceptOpenedAt };
+  for (const opened_at of [undefined, '2026-12-13T23:59:59Z', '2026-02-31T12:30:01Z']) {
+    const preflight = provider({ [paths.shift]: () => Response.json({ ...shift, opened_at }) });
+    assert.deepEqual(await executeOpening(preflight, { autoOpen: gate }), { kind: 'shift_stale' });
+    assert.deepEqual(callPaths(preflight), [paths.register, paths.login, paths.shift]);
+    const createAdvance = provider({ [paths.shift]: () => Response.json({ ...shift, opened_at }) });
+    assert.deepEqual(await execute(advance, createAdvance, { acceptShiftOpenedAt: autoOpen.acceptOpenedAt }),
+      { kind: 'shift_stale', receiptId });
+    assert.deepEqual(callPaths(createAdvance), [paths.register, paths.login, paths.shift]);
+  }
+  const preflight = provider({ [paths.shift]: () => Response.json(openProof) });
+  assert.deepEqual(await executeOpening(preflight, { autoOpen: gate }), { kind: 'register_ready' });
+  assert.equal(openingWrites(preflight).length, 0);
+  const createAdvance = provider({ [paths.shift]: () => Response.json(openProof) });
+  assert.deepEqual(await execute(advance, createAdvance, { acceptShiftOpenedAt: autoOpen.acceptOpenedAt }), ready);
+});
 
 test('prepayment body uses the original goods at total, only the advance via exact CASHLESS IBAN label, and supplied UUID', () => {
   assert.deepEqual(plan.advanceBody, {
