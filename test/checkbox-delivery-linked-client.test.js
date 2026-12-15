@@ -439,6 +439,62 @@ test('links only the confirmed advance, using the official 0 placeholder and rel
   assert.ok(!fake.calls.some(x => x.path === paths.advance));
 });
 
+test('optional outer relation may be absent only when the project response proves its exact nested relation', async () => {
+  for (const [outer, nested, confirmed] of [
+    [undefined, relationId, true],
+    [null, relationId, true],
+    [relationId, relationId, true],
+    [undefined, undefined, false],
+    [undefined, 'different-relation', false],
+    ['', relationId, false],
+    ['different-relation', relationId, false],
+    [relationId, 'different-relation', false]
+  ]) {
+    const fake = provider({ [paths.project]: () => Response.json({
+      ...project, receiptRelationId: outer, receiptBody: { relationId: nested }
+    }) });
+    const diagnostics = [];
+    assert.deepEqual(await execute(link, fake, { advanceProof: ready, onDiagnostic: item => diagnostics.push(item) }),
+      confirmed ? { kind: 'created', projectId, ttn, receiptId, relationId } : { kind: 'outcome_unknown', receiptId });
+    assert.deepEqual(diagnostics, confirmed ? [] : [{ stage: 'project_post', reason: 'project_relation_unverified', httpStatus: 200 }]);
+    assert.deepEqual(callPaths(fake), [paths.register, paths.login, paths.receipt, paths.chain, paths.project]);
+  }
+});
+
+test('diagnoses linked project failures without exposing provider fields or changing authorization', async () => {
+  const privateData = { message: 'synthetic private provider data', receiptId, relationId, token };
+  const http = status => () => Response.json(privateData, { status });
+  for (const [path, reply, options, kind, stage, reason, httpStatus] of [
+    [null, null, { advanceProof: null }, 'chain_unverified', 'project_setup', 'advance_input_unverified'],
+    [paths.register, http(503), {}, 'register_unverified', 'project_register', 'register_http', 503],
+    [paths.register, () => Response.json({ ...register, id: projectId }), {}, 'register_unverified', 'project_register', 'register_identity_unverified', 200],
+    [paths.login, http(401), {}, 'auth_failed', 'project_auth', 'sign_in_http', 401],
+    [paths.login, () => Response.json(privateData), {}, 'auth_failed', 'project_auth', 'sign_in_unverified', 200],
+    [paths.receipt, http(429), {}, 'chain_unverified', 'project_advance', 'advance_lookup_http', 429],
+    [paths.receipt, () => Response.json({ ...fiscalReceipt, fiscal_code: '1122367514' }), {}, 'chain_unverified', 'project_advance', 'advance_proof_unverified'],
+    [paths.chain, http(404), {}, 'chain_unverified', 'project_chain', 'chain_http', 404],
+    [paths.chain, () => Response.json({ ...chain, left_to_pay: 155001 }), {}, 'chain_unverified', 'project_chain', 'chain_amount_mismatch', 200],
+    [paths.chain, () => Response.json({ ...chain, receipt_chain: null }), {}, 'chain_unverified', 'project_chain', 'chain_response_unverified', 200],
+    [null, null, { beforeCreate: () => false }, 'not_sent', 'project_post', 'write_not_authorized'],
+    [paths.project, http(400), {}, 'outcome_unknown', 'project_post', 'project_create_http', 400],
+    [paths.project, () => Response.json({ ...project, rawError: privateData.message }), {}, 'outcome_unknown', 'project_post', 'project_reported_error', 200],
+    [paths.project, () => { throw new Error(privateData.message); }, {}, 'outcome_unknown', 'project_post', 'transport_unverified']
+  ]) {
+    const fake = provider(path == null ? {} : { [path]: reply });
+    const diagnostics = [];
+    const expected = options.advanceProof === null ? { kind } : { kind, receiptId };
+    assert.deepEqual(await execute(link, fake, { advanceProof: ready, ...options, onDiagnostic: item => diagnostics.push(item) }), expected);
+    assert.deepEqual(diagnostics, [{ stage, reason, ...(httpStatus === undefined ? {} : { httpStatus }) }]);
+    assert.equal(callPaths(fake).filter(item => item === paths.project).length, kind === 'outcome_unknown' ? 1 : 0);
+    assert.ok(!callPaths(fake).includes(paths.advance));
+  }
+  const fake = provider({ [paths.project]: http(400) });
+  assert.deepEqual(await execute(link, fake, {
+    advanceProof: ready, onDiagnostic: () => { throw new Error(privateData.message); }
+  }), { kind: 'outcome_unknown', receiptId });
+  assert.equal(callPaths(fake).filter(path => path === paths.project).length, 1);
+});
+
 test('a different, returned, pending, expired, fully paid or amount-mismatched relation is never linked', async () => {
   const unused = provider();
   assert.deepEqual(await execute(link, unused, { advanceProof: { kind: 'advance_pending', receiptId } }),

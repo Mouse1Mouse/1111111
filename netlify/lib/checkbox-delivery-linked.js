@@ -187,7 +187,7 @@ export async function checkLinkedCheckoutBeforeWaybill(accepted, {
 function logLinkedShiftDiagnostic({ stage, reason, httpStatus } = {}) {
   // Adapter emits only fixed diagnostic codes. Do not include receipt/order
   // data, the raw provider response, credentials, or request details.
-  if (!/^(?:advance_shift|preflight_shift|advance_probe)$/u.test(stage ?? '') ||
+  if (!/^(?:advance_shift|preflight_shift|advance_probe|project_(?:setup|register|auth|advance|chain|post))$/u.test(stage ?? '') ||
       !/^[a-z][a-z0-9_]{0,60}$/u.test(reason ?? '')) return;
   console.info('checkbox_linked_verification', { stage, reason,
     ...((Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599) ? { httpStatus } : {}) });

@@ -200,18 +200,23 @@ function receiptProof(value, plan, registerId, shiftId) {
   return safe('advance_confirmed', { receiptId: plan.receiptId, relationId, fiscalCode });
 }
 
-function verifiedChain(value, plan, proof) {
+function chainProblem(value, plan, proof) {
+  if (!record(value) || !record(value.receipt_chain)) return 'chain_response_unverified';
   const chain = value?.receipt_chain;
   const before = chain?.pre_payment_receipts;
   const returns = chain?.returned_receipts;
   const mapping = chain?.returned_receipts_mapping;
-  return value?.relation_id === proof.relationId && value.pre_payment_status === 'PARTIAL_PAID' &&
-    value.paid_sum === plan.prepaymentKopecks && value.total_sum === plan.totalKopecks &&
-    value.left_to_pay === plan.codKopecks && (value.paid_by_cash_sum == null || value.paid_by_cash_sum === 0) &&
-    (value.receipt_chain_count == null || value.receipt_chain_count === 1) && value.is_debt_receipt !== true &&
-    Array.isArray(before) && before.length === 1 && uuid(before[0]) === plan.receiptId &&
-    chain.after_payment_receipt == null && (returns == null || (Array.isArray(returns) && returns.length === 0)) &&
-    (mapping == null || (record(mapping) && Object.keys(mapping).length === 0));
+  if (value.relation_id !== proof.relationId) return 'chain_relation_mismatch';
+  if (value.pre_payment_status !== 'PARTIAL_PAID' || value.is_debt_receipt === true) return 'chain_status_unverified';
+  if (value.paid_sum !== plan.prepaymentKopecks || value.total_sum !== plan.totalKopecks ||
+      value.left_to_pay !== plan.codKopecks || (value.paid_by_cash_sum != null && value.paid_by_cash_sum !== 0)) {
+    return 'chain_amount_mismatch';
+  }
+  if ((value.receipt_chain_count != null && value.receipt_chain_count !== 1) ||
+      !Array.isArray(before) || before.length !== 1 || uuid(before[0]) !== plan.receiptId) return 'chain_advance_mismatch';
+  if (chain.after_payment_receipt != null || (returns != null && (!Array.isArray(returns) || returns.length !== 0)) ||
+      (mapping != null && (!record(mapping) || Object.keys(mapping).length !== 0))) return 'chain_not_open';
+  return null;
 }
 
 function emptyActiveShifts(value) {
@@ -310,8 +315,18 @@ async function run({
   beforeCreate = () => true, advanceProof, waitForPending = false, autoOpen, acceptShiftOpenedAt, onDiagnostic,
   since, excludeReceiptId, now = Date.now
 } = {}, step) {
+  const diagnostic = (stage, reason, status) => {
+    if (typeof onDiagnostic !== 'function') return;
+    const httpStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
+    try { void Promise.resolve(onDiagnostic(Object.freeze({ stage, reason,
+      ...(httpStatus === undefined ? {} : { httpStatus }) }))).catch(() => {}); }
+    catch { /* Diagnostics cannot affect the fiscal request. */ }
+  };
   if (!validConfig(config) || typeof fetchImpl !== 'function' || typeof beforeCreate !== 'function' ||
-      !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 12000) return safe('not_configured');
+      !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 12000) {
+    if (step === 'project') diagnostic('project_setup', 'configuration_unverified');
+    return safe('not_configured');
+  }
   let plan;
   if (step === 'preflight') {
     if (!validTax(config.taxCode)) return safe('tax_unverified');
@@ -320,7 +335,10 @@ async function run({
           typeof autoOpen.acceptExistingOpenedAt !== 'function'))) return safe('shift_open_not_sent');
   } else {
     try { plan = copyPlan(input); } catch {}
-    if (!plan) return safe('invalid_project');
+    if (!plan) {
+      if (step === 'project') diagnostic('project_setup', 'plan_unverified');
+      return safe('invalid_project');
+    }
   }
   let recoverySince, excludedReceipt;
   if (step === 'recovery_probe') {
@@ -329,21 +347,18 @@ async function run({
     if (!recoverySince || (excludeReceiptId !== undefined && excludedReceipt !== plan.receiptId)) return safe('recovery_unverified');
   }
   if (step === 'project' && (advanceProof?.kind !== 'advance_confirmed' || uuid(advanceProof.receiptId) !== plan.receiptId ||
-      !matches(advanceProof.relationId, OPAQUE) || !matches(advanceProof.fiscalCode, OPAQUE))) return safe('chain_unverified');
+      !matches(advanceProof.relationId, OPAQUE) || !matches(advanceProof.fiscalCode, OPAQUE))) {
+    diagnostic('project_setup', 'advance_input_unverified');
+    return safe('chain_unverified');
+  }
   const identity = plan ? { receiptId: plan.receiptId } : undefined;
-  const diagnostic = (stage, reason, status) => {
-    if (typeof onDiagnostic !== 'function') return;
-    const httpStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
-    try { void Promise.resolve(onDiagnostic(Object.freeze({ stage, reason,
-      ...(httpStatus === undefined ? {} : { httpStatus }) }))).catch(() => {}); }
-    catch { /* Diagnostics cannot affect the fiscal request. */ }
-  };
   const controller = new AbortController();
   const headers = {
     accept: 'application/json', 'content-type': 'application/json',
     'X-Client-Name': 'MIVA Telegram Delivery', 'X-Client-Version': '1.0.0', 'X-License-Key': config.licenseKey
   };
   let phase = 'register_unverified', timer, pendingProof;
+  let projectStage = step === 'project' ? 'project_register' : null;
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => { controller.abort(); reject(new Error('Checkbox deadline')); }, timeoutMs);
   });
@@ -375,15 +390,24 @@ async function run({
     return Promise.race([pending, deadline]);
   };
   try {
-    const register = (await request('/api/v1/cash-registers/info', 'GET', 200))?.data;
+    const registerResponse = await request('/api/v1/cash-registers/info', 'GET', 200);
+    const register = registerResponse?.data;
     const registerId = uuid(register?.id);
     if (!registerId || register.is_test !== false ||
         (config.cashRegisterId && registerId !== uuid(config.cashRegisterId)) ||
-        (config.cashRegisterFiscalNumber && register.fiscal_number !== config.cashRegisterFiscalNumber)) return safe(phase, identity);
+        (config.cashRegisterFiscalNumber && register.fiscal_number !== config.cashRegisterFiscalNumber)) {
+      if (projectStage) diagnostic(projectStage, registerResponse?.status === 200
+        ? 'register_identity_unverified' : 'register_http', registerResponse?.status);
+      return safe(phase, identity);
+    }
     phase = 'auth_failed';
+    if (projectStage) projectStage = 'project_auth';
     const signedIn = await request('/api/v1/cashier/signinPinCode', 'POST', 200, { body: { pin_code: config.cashierPin } });
     const token = signedIn?.data?.access_token;
-    if (!matches(token, /^[A-Za-z0-9_.-]{16,8192}$/u)) return safe(phase, identity);
+    if (!matches(token, /^[A-Za-z0-9_.-]{16,8192}$/u)) {
+      if (projectStage) diagnostic(projectStage, signedIn?.status === 200 ? 'sign_in_unverified' : 'sign_in_http', signedIn?.status);
+      return safe(phase, identity);
+    }
 
     if (step === 'advance' || step === 'preflight') {
       phase = 'shift_unverified';
@@ -537,10 +561,18 @@ async function run({
       if (proof.kind === 'outcome_unknown') diagnostic('advance_probe', 'receipt_lookup_proof_unverified', 200);
       return proof;
     }
+    let advanceLookupFailed = false;
     const checkReceipt = async () => {
       const seen = await request(`/api/v1/receipts/${plan.receiptId}`, 'GET', 200, { token });
+      if (projectStage && seen?.status !== 200) {
+        advanceLookupFailed = true;
+        diagnostic(projectStage, 'advance_lookup_http', seen?.status);
+      }
       return seen?.status === 429 ? safe('advance_pending', identity) : receiptProof(seen?.data, plan, registerId);
     };
+    if (projectStage) projectStage = 'project_advance';
+    // Keep the existing failure classification on a transport failure. On an
+    // HTTP failure the lookup can still produce `advance_pending` (429).
     const proof = await checkReceipt();
     if (step === 'read') {
       if (waitForPending !== true || proof.kind !== 'advance_pending') return proof;
@@ -559,10 +591,17 @@ async function run({
     }
     phase = 'chain_unverified';
     if (proof.kind !== 'advance_confirmed' || proof.relationId !== advanceProof.relationId || proof.fiscalCode !== advanceProof.fiscalCode) {
+      if (!advanceLookupFailed) diagnostic('project_advance', proof.kind === 'advance_pending'
+        ? 'advance_lookup_pending' : 'advance_proof_unverified');
       return safe(phase, identity);
     }
+    projectStage = 'project_chain';
     const chain = await request(`/api/v1/prepayment-receipts/${encodeURIComponent(proof.relationId)}`, 'GET', 200, { token });
-    if (!verifiedChain(chain?.data, plan, proof)) return safe(phase, identity);
+    const chainFailure = chain?.status === 200 ? chainProblem(chain.data, plan, proof) : 'chain_http';
+    if (chainFailure) {
+      diagnostic(projectStage, chainFailure, chain?.status);
+      return safe(phase, identity);
+    }
     // The verified relation (not "0 грн") carries the remaining sum into the
     // linked project. Both current request schema and the Wiki JSON place
     // relationId beside payments, never inside a payment object.
@@ -573,17 +612,43 @@ async function run({
         relationId: proof.relationId, ...(plan.delivery ? { delivery: plan.delivery } : {})
       }
     };
-    const created = (await request('/api/v1/ettn/prepayment', 'POST', 200, { body: payload, token, write: true }))?.data;
-    if (phase !== 'outcome_unknown') return safe(phase, identity);
+    projectStage = 'project_post';
+    const response = await request('/api/v1/ettn/prepayment', 'POST', 200, { body: payload, token, write: true });
+    if (phase !== 'outcome_unknown') {
+      diagnostic(projectStage, 'write_not_authorized');
+      return safe(phase, identity);
+    }
+    if (response?.status !== 200) {
+      diagnostic(projectStage, 'project_create_http', response?.status);
+      return safe(phase, identity);
+    }
+    const created = response.data;
     const projectId = uuid(created?.id);
-    if (!projectId || created.ettnNumber !== plan.ttn || created.receiptRelationId !== proof.relationId ||
-        uuid(created.cashRegister?.id) !== registerId || !matches(created.status, /^created$/iu) ||
-        (created.totalSum !== 0 && created.totalSum !== plan.codKopecks) ||
-        (created.provider != null && created.provider !== 'novapost') ||
-        (created.rawError != null && created.rawError !== '') ||
-        (created.receiptBody?.relationId != null && created.receiptBody.relationId !== proof.relationId)) return safe(phase, identity);
+    // BaseEttnResponse does not require the outer receiptRelationId. In its
+    // absence require independent exact proof in receiptBody; neither an
+    // absent proof nor a disagreement between the two can confirm creation.
+    const outerRelation = created?.receiptRelationId;
+    const bodyRelation = created?.receiptBody?.relationId;
+    const relationMatches = (outerRelation ?? bodyRelation) === proof.relationId &&
+      (bodyRelation == null || bodyRelation === proof.relationId);
+    const responseProblem = !record(created) || !projectId ? 'project_response_unverified'
+      : created.ettnNumber !== plan.ttn ? 'project_waybill_mismatch'
+        : !relationMatches ? 'project_relation_unverified'
+          : uuid(created.cashRegister?.id) !== registerId ? 'project_register_mismatch'
+            : (created.rawError != null && created.rawError !== '') ? 'project_reported_error'
+              : !matches(created.status, /^created$/iu) ? 'project_status_unverified'
+                : (created.totalSum !== 0 && created.totalSum !== plan.codKopecks) ? 'project_amount_mismatch'
+                  : (created.provider != null && created.provider !== 'novapost') ? 'project_provider_mismatch' : null;
+    if (responseProblem) {
+      diagnostic(projectStage, responseProblem, 200);
+      return safe(phase, identity);
+    }
     return safe('created', { projectId, ttn: plan.ttn, receiptId: plan.receiptId, relationId: proof.relationId });
-  } catch { return pendingProof && controller.signal.aborted ? pendingProof : safe(phase, identity); }
+  } catch {
+    if (projectStage) diagnostic(projectStage, phase === 'not_sent' ? 'write_guard_unverified'
+      : controller.signal.aborted ? 'deadline_exceeded' : 'transport_unverified');
+    return pendingProof && controller.signal.aborted ? pendingProof : safe(phase, identity);
+  }
   finally { clearTimeout(timer); controller.abort(); }
 }
 
