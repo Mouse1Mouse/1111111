@@ -19,6 +19,13 @@ const DEFAULT_TIMEOUT_MS = 8500;
 const PENDING_READ_PAUSES_MS = [300, 800];
 const ACTIVE_SHIFT_QUERY = '?statuses=CREATED&statuses=OPENING&statuses=OPENED&statuses=CLOSING&limit=1';
 const OPEN_SHIFT_PAUSES_MS = [300, 800];
+const RECOVERY_PAGE_SIZE = 100;
+const RECOVERY_PROJECT_STATUSES = new Set(['CREATED', 'CANCELLED', 'RECEIPT_ERROR', 'DONE', 'DONE_WITHOUT_SMS', 'RETURNED']);
+const RECOVERY_RECEIPT_STATUSES = new Set(['CREATED', 'DONE', 'ERROR', 'CANCELLATION', 'CANCELLED']);
+const RECOVERY_RECEIPT_TYPES = new Set(['SELL', 'RETURN', 'SERVICE_IN', 'SERVICE_OUT', 'SERVICE_CURRENCY',
+  'CURRENCY_EXCHANGE', 'PAWNSHOP', 'CASH_WITHDRAWAL']);
+const KYIV_FISCAL_TIME = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Kyiv', year: 'numeric',
+  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
 
 const record = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const matches = (value, re) => typeof value === 'string' && re.test(value);
@@ -229,6 +236,62 @@ function approvedShiftTime(value, acceptOpenedAt) {
     timestamp(value) && acceptOpenedAt(value) === true;
 }
 
+function currentFiscalDayStart(since, now) {
+  if (!approvedShiftTime(since, () => true)) return null;
+  let observed;
+  try { observed = typeof now === 'function' ? now() : now; } catch { return null; }
+  const start = Date.parse(since);
+  if (!Number.isFinite(observed) || observed < start || observed - start > 25 * 60 * 60 * 1000 || start % 1000 !== 0) return null;
+  const parts = time => Object.fromEntries(KYIV_FISCAL_TIME.formatToParts(time).map(({ type, value }) => [type, value]));
+  const a = parts(start), b = parts(observed);
+  if (a.hour !== '00' || a.minute !== '00' || a.second !== '00' ||
+      ['year', 'month', 'day'].some(key => a[key] !== b[key])) return null;
+  return new Date(start).toISOString();
+}
+
+function checkRecoveryProjects(values, plan) {
+  if (!Array.isArray(values) || values.length >= RECOVERY_PAGE_SIZE) return 'project_list_unverified';
+  const ids = new Set();
+  for (const value of values) {
+    const id = uuid(value?.id);
+    if (!id || ids.has(id) || !matches(value.ettnNumber, TTN) || !uuid(value.cashRegister?.id) ||
+        (value.provider !== undefined && value.provider !== 'novapost') || !timestamp(value.dateCreated) ||
+        typeof value.status !== 'string' || !RECOVERY_PROJECT_STATUSES.has(value.status.toUpperCase())) {
+      return 'project_list_unverified';
+    }
+    ids.add(id);
+    // Even a project for this TTN on another register is a conflict.
+    if (value.ettnNumber === plan.ttn) return 'possible_existing_project';
+  }
+  return null;
+}
+
+function checkRecoveryReceipts(value, plan, registerId, excludeId) {
+  const results = value?.results;
+  if (value?.meta?.limit !== RECOVERY_PAGE_SIZE || value.meta.offset !== 0 || !Array.isArray(results) ||
+      results.length >= RECOVERY_PAGE_SIZE || (value.meta.total_items !== undefined && value.meta.total_items !== results.length)) {
+    return 'receipt_list_unverified';
+  }
+  const ids = new Set();
+  for (const row of results) {
+    const id = uuid(row?.id);
+    const registerSignals = [row?.cash_register_id, row?.cash_register?.id, row?.shift?.cash_register?.id].filter(signal => signal != null);
+    if (!id || ids.has(id) || !registerSignals.length || registerSignals.some(signal => uuid(signal) !== registerId) ||
+        row.is_test === true || !RECOVERY_RECEIPT_TYPES.has(row.type) || !RECOVERY_RECEIPT_STATUSES.has(row.status) ||
+        !Number.isSafeInteger(row.total_sum) || !Number.isSafeInteger(row.total_payment) || !Array.isArray(row.payments) ||
+        row.payments.some(payment => typeof payment?.type !== 'string' || !payment.type || !Number.isSafeInteger(payment.value))) {
+      return 'receipt_list_unverified';
+    }
+    ids.add(id);
+    if (id === excludeId) continue;
+    if (id === plan.receiptId || (row.type === 'SELL' && (row.total_sum === plan.prepaymentKopecks ||
+        row.total_payment === plan.prepaymentKopecks || row.payments.some(payment => payment.value === plan.prepaymentKopecks)))) {
+      return 'possible_existing_receipt';
+    }
+  }
+  return null;
+}
+
 function openingProof(value, id, register, taxCode, acceptOpenedAt) {
   if (!openingContext(value, id, register)) return 'shift_open_unverified';
   if (value.status === 'CLOSED') return 'shift_open_failed';
@@ -244,7 +307,8 @@ function openingProof(value, id, register, taxCode, acceptOpenedAt) {
 
 async function run({
   plan: input, config, fetchImpl = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS,
-  beforeCreate = () => true, advanceProof, waitForPending = false, autoOpen, acceptShiftOpenedAt
+  beforeCreate = () => true, advanceProof, waitForPending = false, autoOpen, acceptShiftOpenedAt, onDiagnostic,
+  since, excludeReceiptId, now = Date.now
 } = {}, step) {
   if (!validConfig(config) || typeof fetchImpl !== 'function' || typeof beforeCreate !== 'function' ||
       !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 12000) return safe('not_configured');
@@ -258,9 +322,22 @@ async function run({
     try { plan = copyPlan(input); } catch {}
     if (!plan) return safe('invalid_project');
   }
+  let recoverySince, excludedReceipt;
+  if (step === 'recovery_probe') {
+    recoverySince = currentFiscalDayStart(since, now);
+    excludedReceipt = excludeReceiptId === undefined ? null : uuid(excludeReceiptId);
+    if (!recoverySince || (excludeReceiptId !== undefined && excludedReceipt !== plan.receiptId)) return safe('recovery_unverified');
+  }
   if (step === 'project' && (advanceProof?.kind !== 'advance_confirmed' || uuid(advanceProof.receiptId) !== plan.receiptId ||
       !matches(advanceProof.relationId, OPAQUE) || !matches(advanceProof.fiscalCode, OPAQUE))) return safe('chain_unverified');
   const identity = plan ? { receiptId: plan.receiptId } : undefined;
+  const diagnostic = (stage, reason, status) => {
+    if (typeof onDiagnostic !== 'function') return;
+    const httpStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
+    try { void Promise.resolve(onDiagnostic(Object.freeze({ stage, reason,
+      ...(httpStatus === undefined ? {} : { httpStatus }) }))).catch(() => {}); }
+    catch { /* Diagnostics cannot affect the fiscal request. */ }
+  };
   const controller = new AbortController();
   const headers = {
     accept: 'application/json', 'content-type': 'application/json',
@@ -270,7 +347,7 @@ async function run({
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => { controller.abort(); reject(new Error('Checkbox deadline')); }, timeoutMs);
   });
-  const request = (path, method, expected, { body, token, write = false, open } = {}) => {
+  const request = (path, method, expected, { body, token, write = false, open, readAbsence = false } = {}) => {
     const pending = Promise.resolve().then(async () => {
       if (controller.signal.aborted) return null;
       if (write) {
@@ -288,11 +365,12 @@ async function run({
         signal: controller.signal, redirect: 'error',
         ...(body === undefined ? {} : { body: JSON.stringify(body) })
       });
-      if (controller.signal.aborted || response?.redirected || response?.status !== expected) {
+      const readBody = response?.status === expected || (readAbsence && response?.status === 404);
+      if (controller.signal.aborted || response?.redirected || !readBody) {
         try { void response?.body?.cancel().catch(() => {}); } catch {}
         return { status: controller.signal.aborted || response?.redirected ? 0 : response?.status };
       }
-      return { status: expected, data: await readJson(response) };
+      return { status: response.status, data: await readJson(response) };
     });
     return Promise.race([pending, deadline]);
   };
@@ -349,24 +427,116 @@ async function run({
         }
         return safe(last);
       }
-      const shift = (await request('/api/v1/cashier/shift', 'GET', 200, { token }))?.data;
+      const stage = step === 'advance' ? 'advance_shift' : 'preflight_shift';
+      let seen;
+      try { seen = await request('/api/v1/cashier/shift', 'GET', 200, { token }); }
+      catch {
+        diagnostic(stage, 'cashier_shift_transport');
+        return safe(phase, identity);
+      }
+      if (seen?.status !== 200 || !record(seen.data)) {
+        diagnostic(stage, seen?.status === 200 ? 'cashier_shift_response_invalid' : 'cashier_shift_http', seen?.status);
+        return safe(phase, identity);
+      }
+      const shift = seen.data;
       const shiftId = uuid(shift?.id);
-      if (register.has_shift !== true || !shiftId || shift.status !== 'OPENED' || shift.closed_at != null ||
-          uuid(shift.cash_register?.id) !== registerId || shift.cash_register.active !== true) return safe(phase, identity);
-      const approveDay = step === 'advance' ? acceptShiftOpenedAt : autoOpen?.acceptExistingOpenedAt;
+      const approveDay = step === 'advance' ? acceptShiftOpenedAt : autoOpen?.acceptExistingOpenedAt ?? acceptShiftOpenedAt;
+      // The CashRegisterDeviceModel has_shift is an ancillary flag for the
+      // register agent. The authenticated /cashier/shift describes the actual
+      // active shift. After carrier creation, let this authoritative response
+      // corroborate a literal stale false, but never a missing/malformed flag,
+      // an offline register, or a shift without a fresh day check.
+      const staleRegisterHint = (step === 'advance' || (step === 'preflight' && !autoOpen)) &&
+        register.has_shift === false && onlineRegister(register) &&
+        typeof approveDay === 'function';
+      if (register.has_shift !== true && !staleRegisterHint) {
+        diagnostic(stage, 'register_shift_hint_unverified');
+        return safe(phase, identity);
+      }
+      if (!shiftId || shift.status !== 'OPENED' || shift.closed_at != null) {
+        diagnostic(stage, 'cashier_shift_not_open');
+        return safe(phase, identity);
+      }
+      if (uuid(shift.cash_register?.id) !== registerId || shift.cash_register.active !== true ||
+          (staleRegisterHint && (config.cashRegisterFiscalNumber || register.fiscal_number) &&
+            shift.cash_register.fiscal_number !== (config.cashRegisterFiscalNumber || register.fiscal_number))) {
+        diagnostic(stage, 'cashier_shift_register_mismatch');
+        return safe(phase, identity);
+      }
       if (approveDay !== undefined) {
         phase = 'shift_stale';
-        if (typeof approveDay !== 'function' || !approvedShiftTime(shift.opened_at, approveDay)) return safe(phase, identity);
+        if (typeof approveDay !== 'function' || !approvedShiftTime(shift.opened_at, approveDay)) {
+          diagnostic(stage, 'cashier_shift_day_unverified');
+          return safe(phase, identity);
+        }
       }
       phase = 'tax_unverified';
       const taxCode = step === 'preflight' ? config.taxCode : plan.taxCode;
-      if (!Array.isArray(shift.taxes) || shift.taxes.filter(tax => tax?.code === taxCode).length !== 1) return safe(phase, identity);
+      if (!Array.isArray(shift.taxes) || shift.taxes.filter(tax => tax?.code === taxCode).length !== 1) {
+        diagnostic(stage, 'cashier_shift_tax_unverified');
+        return safe(phase, identity);
+      }
+      if (staleRegisterHint) diagnostic(stage, 'stale_register_hint_overruled');
       if (step === 'preflight') return safe('register_ready');
       const response = await request('/api/v1/prepayment-receipts', 'POST', 201, { body: plan.advanceBody, token, write: true });
       return phase === 'outcome_unknown' ? receiptProof(response?.data, plan, registerId, shiftId) : safe(phase, identity);
     }
 
     phase = 'outcome_unknown';
+    if (step === 'recovery_probe') {
+      phase = 'recovery_unverified';
+      if (currentFiscalDayStart(since, now) !== recoverySince) return safe(phase);
+      if (excludedReceipt) {
+        const existing = (await request(`/api/v1/receipts/${excludedReceipt}`, 'GET', 200, { token }))?.data;
+        if (receiptProof(existing, plan, registerId).kind !== 'advance_confirmed') {
+          diagnostic('recovery_probe', 'excluded_receipt_unverified');
+          return safe(phase);
+        }
+      }
+      const params = { offset: '0', limit: String(RECOVERY_PAGE_SIZE) };
+      const projectQuery = new URLSearchParams({ ...params, provider: 'novapost', date_from: recoverySince });
+      const receiptQuery = new URLSearchParams({ ...params, cash_register_id: registerId,
+        from_date: recoverySince, self_receipts: 'false' });
+      const [projects, receipts] = await Promise.all([
+        request(`/api/v1/ettn?${projectQuery}`, 'GET', 200, { token }),
+        request(`/api/v1/receipts/search?${receiptQuery}`, 'GET', 200, { token })
+      ]);
+      if (currentFiscalDayStart(since, now) !== recoverySince) return safe(phase);
+      const blocker = checkRecoveryProjects(projects?.data, plan) ??
+        checkRecoveryReceipts(receipts?.data, plan, registerId, excludedReceipt);
+      if (blocker) {
+        diagnostic('recovery_probe', blocker);
+        return safe(blocker.startsWith('possible_existing_') ? blocker : phase);
+      }
+      return safe('recovery_clear');
+    }
+    if (step === 'probe') {
+      let seen;
+      try { seen = await request(`/api/v1/receipts/${plan.receiptId}`, 'GET', 200, { token, readAbsence: true }); }
+      catch {
+        diagnostic('advance_probe', 'receipt_lookup_transport');
+        return safe(phase, identity);
+      }
+      if (seen?.status === 404 && only(seen.data, ['code', 'message']) && seen.data.code === 'base.not_found' &&
+          typeof seen.data.message === 'string' && seen.data.message.trim()) {
+        // The published Checkbox GET-by-UUID protocol defines 404 as
+        // absence. Require the authenticated exact endpoint and its coded JSON
+        // error, not a proxy/route page, and never infer absence for other IDs.
+        return safe('advance_absent', identity);
+      }
+      if (seen?.status === 429) return safe('advance_pending', identity);
+      if (seen?.status === 401 || seen?.status === 403) {
+        diagnostic('advance_probe', 'receipt_lookup_auth', seen.status);
+        return safe('auth_failed', identity);
+      }
+      if (seen?.status !== 200) {
+        diagnostic('advance_probe', 'receipt_lookup_unverified', seen?.status);
+        return safe(phase, identity);
+      }
+      const proof = receiptProof(seen.data, plan, registerId);
+      if (proof.kind === 'outcome_unknown') diagnostic('advance_probe', 'receipt_lookup_proof_unverified', 200);
+      return proof;
+    }
     const checkReceipt = async () => {
       const seen = await request(`/api/v1/receipts/${plan.receiptId}`, 'GET', 200, { token });
       return seen?.status === 429 ? safe('advance_pending', identity) : receiptProof(seen?.data, plan, registerId);
@@ -423,5 +593,9 @@ export const createCheckboxAdvanceReceipt = options => run(options, 'advance');
 export const verifyLinkedCheckoutRegister = options => run(options, 'preflight');
 /** One read-only check by default; optional finite polling uses the same auth and deadline. */
 export const readCheckboxAdvanceReceipt = options => run(options, 'read');
+/** Probe only the same receipt UUID. `advance_absent` is not a retry permit. */
+export const probeCheckboxAdvanceReceipt = options => run(options, 'probe');
+/** Additional duplicate screen limited to the exact register/current Kyiv day, with no writes. */
+export const probeCheckboxRecovery = options => run(options, 'recovery_probe');
 /** Caller must separately claim the linked project for this exact TTN. */
 export const createCheckboxLinkedDeliveryProject = options => run(options, 'project');

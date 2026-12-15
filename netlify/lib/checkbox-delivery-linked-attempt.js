@@ -52,19 +52,24 @@ function exactKeys(input, canonical) {
 function validateRecord(value, ttn) {
   if (!plain(value)) throw invalid();
   const { version, state, ttn: recordTtn, orderId, attemptId, startedAt, advanceId,
-    receiptId, advanceObservedAt, relationId, advanceConfirmedAt, projectStartedAt, projectId, createdAt } = value;
+    advanceRecoveryReservedAt, receiptId, advanceObservedAt, relationId, advanceConfirmedAt,
+    projectStartedAt, projectId, createdAt } = value;
   const started = isoTimestamp(startedAt);
   if (version !== 2 || recordTtn !== ttn || !matches(recordTtn, TTN) || !matches(orderId, ORDER) ||
       !matches(attemptId, ATTEMPT) || started === null || advanceId !== checkboxDeliveryAdvanceId(ttn)) throw invalid();
-  const base = { version, state, ttn, orderId, attemptId, startedAt, advanceId };
+  const recovered = advanceRecoveryReservedAt === undefined ? null : isoTimestamp(advanceRecoveryReservedAt);
+  if (advanceRecoveryReservedAt !== undefined && (recovered === null || recovered <= started)) throw invalid();
+  const earliest = recovered ?? started;
+  const base = { version, state, ttn, orderId, attemptId, startedAt, advanceId,
+    ...(recovered === null ? {} : { advanceRecoveryReservedAt }) };
   if (state === 'advance_reserved') return exactKeys(value, base);
   if (receiptId !== advanceId) throw invalid();
   const observed = advanceObservedAt === undefined ? null : isoTimestamp(advanceObservedAt);
-  if (advanceObservedAt !== undefined && (observed === null || observed < started)) throw invalid();
+  if (advanceObservedAt !== undefined && (observed === null || observed < earliest)) throw invalid();
   const receipt = { ...base, receiptId, ...(observed === null ? {} : { advanceObservedAt }) };
   if (state === 'advance_processing' && observed !== null) return exactKeys(value, receipt);
   const confirmed = isoTimestamp(advanceConfirmedAt);
-  if (!matches(relationId, RELATION) || confirmed === null || confirmed < (observed ?? started)) throw invalid();
+  if (!matches(relationId, RELATION) || confirmed === null || confirmed < (observed ?? earliest)) throw invalid();
   const linked = { ...receipt, relationId, advanceConfirmedAt };
   if (state === 'advance_done') return exactKeys(value, linked);
   const projectStarted = isoTimestamp(projectStartedAt);
@@ -219,9 +224,11 @@ function makeIo({ ttn, fetchImpl, storeFactory, lambdaEvent, timeoutMs }) {
 }
 
 /**
- * The journal cannot call Checkbox, issue a receipt, send an SMS, clear an
- * existing attempt, or grant a provider POST after uncertainty. Only a
- * successful conditional reservation permits one subsequent provider POST.
+ * The journal cannot call Checkbox, issue a receipt, send an SMS, or clear an
+ * existing attempt. The original reservation never permits a repeat POST.
+ * A separate one-off recovery reservation is only a concurrency barrier: the
+ * caller must verify authorization, known pre-POST failure and absence of
+ * existing fiscal records before it may use it to create an advance.
  * Callers authenticate each supplier response, verify DONE/relation evidence
  * before confirming the advance, and verify project/TTN before confirmation.
  */
@@ -270,6 +277,12 @@ export function createCheckboxDeliveryLinkedAttemptStore({ lambdaEvent, fetchImp
       } catch {
         return outcome('unverified');
       }
+    },
+    async reserveAdvanceRecovery(input) {
+      return transition(input, ['advance_reserved'], 'recovery_reserved', (previous, { reservedAt }) => {
+        if (previous.advanceRecoveryReservedAt !== undefined || isoTimestamp(reservedAt) === null) throw invalid();
+        return { ...previous, advanceRecoveryReservedAt: reservedAt };
+      });
     },
     async markAdvanceProcessing(input) {
       return transition(input, ['advance_reserved'], 'advance_processing',

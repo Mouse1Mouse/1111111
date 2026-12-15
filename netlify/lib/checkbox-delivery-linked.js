@@ -6,7 +6,7 @@ import { claimLinkedShiftOpen } from './nova-poshta-claim.js';
 import { ORDER_STATUSES, markPrepaymentReceived } from './order-core.js';
 import {
   buildCheckboxLinkedDeliveryPlan, createCheckboxAdvanceReceipt, createCheckboxLinkedDeliveryProject,
-  readCheckboxAdvanceReceipt, verifyLinkedCheckoutRegister
+  probeCheckboxAdvanceReceipt, probeCheckboxRecovery, readCheckboxAdvanceReceipt, verifyLinkedCheckoutRegister
 } from './checkbox-delivery-linked-client.js';
 import { checkboxDeliveryAdvanceId, createCheckboxDeliveryLinkedAttemptStore } from './checkbox-delivery-linked-attempt.js';
 
@@ -19,6 +19,7 @@ const SHA256 = /^[a-f0-9]{64}$/u;
 const safe = kind => ({ kind });
 const operatorStatuses = new Set([ORDER_STATUSES.READY_TO_SHIP, ORDER_STATUSES.AWAITING_PREPAYMENT]);
 const SHIFT_NAMESPACE = Buffer.from('4683e38a497852808a9b8cb6b5b07701', 'hex');
+const RECOVERY_MAX_MS = 30 * 60 * 1000;
 
 export function linkedRegisterShiftKey(registerRef, now) {
   if ((!FISCAL_NUMBER.test(registerRef ?? '') && !UUID.test(registerRef ?? '')) || !Number.isFinite(now)) return null;
@@ -47,6 +48,29 @@ function fiscalDayMatches(openedAt, current) {
 function dateMs(value) {
   const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
   return Number.isFinite(parsed) && parsed > 0 && new Date(parsed).toISOString() === value ? parsed : null;
+}
+
+// Production one-off only. The operator provides the exact TTN, both
+// amounts in kopecks, and a short expiry; never scans/resubmits other cards.
+export function selectedLinkedRecovery(env, now) {
+  if (env.CONTEXT !== undefined && env.CONTEXT !== 'production') return null;
+  const raw = env.MIVA_CHECKBOX_LINKED_RECOVERY;
+  const parts = /^([0-9]{14})@([1-9][0-9]{0,8})@([1-9][0-9]{0,8})@([^@]{24})$/u.exec(raw ?? '');
+  if (!parts) return null;
+  const [, ttn, advance, cod, expiry] = parts;
+  const expiresAt = dateMs(expiry);
+  if (expiresAt === null || expiresAt <= now || expiresAt - now > RECOVERY_MAX_MS || kyivDay(expiresAt) !== kyivDay(now)) return null;
+  return { raw, ttn, prepaymentKopecks: Number(advance), codKopecks: Number(cod), day: kyivDay(now) };
+}
+
+function businessDayStart(now) {
+  const day = kyivDay(now);
+  let low = now - 36 * 3600000, high = now;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (kyivDay(mid) === day) high = mid; else low = mid + 1;
+  }
+  return new Date(low).toISOString();
 }
 
 function rollout(env, now) {
@@ -124,11 +148,12 @@ export function acceptLinkedCheckoutAdvance(order, shipment, { operatorAuthorize
 }
 
 export async function checkLinkedCheckoutBeforeWaybill(accepted, {
-  env = process.env, now = Date.now, claim = claimLinkedShiftOpen, verify = verifyLinkedCheckoutRegister
+  env = process.env, now = Date.now, claim = claimLinkedShiftOpen, verify = verifyLinkedCheckoutRegister,
+  onDiagnostic = logLinkedShiftDiagnostic
 } = {}) {
   const selected = rollout(env, now());
   if (!selected || accepted?.preview?.start !== selected.start) return safe('not_configured');
-  if (env.MIVA_CHECKBOX_LINKED_AUTO_OPEN !== 'enabled') return verify({ config: selected.config, timeoutMs: 4400 });
+  if (env.MIVA_CHECKBOX_LINKED_AUTO_OPEN !== 'enabled') return verify({ config: selected.config, timeoutMs: 4400, onDiagnostic });
   const start = now();
   if (closeWindow(start)) return safe('shift_closing_window');
   const shift = linkedRegisterShiftKey(selected.registerRef, start);
@@ -141,7 +166,7 @@ export async function checkLinkedCheckoutBeforeWaybill(accepted, {
       current.config.licenseKey === selected.config.licenseKey && current.config.cashierPin === selected.config.cashierPin &&
       current.config.cashRegisterId === selected.config.cashRegisterId;
   };
-  const result = await verify({ config: selected.config, timeoutMs: 8000, autoOpen: {
+  const result = await verify({ config: selected.config, timeoutMs: 8000, onDiagnostic, autoOpen: {
     shiftId: shift.shiftId,
     acceptExistingOpenedAt: openedAt => fiscalDayMatches(openedAt, now()),
     acceptOpenedAt: openedAt => {
@@ -157,6 +182,15 @@ export async function checkLinkedCheckoutBeforeWaybill(accepted, {
   } });
   if (result?.kind === 'register_ready' && !gate()) return safe(closeWindow(now()) ? 'shift_closing_window' : 'not_configured');
   return result;
+}
+
+function logLinkedShiftDiagnostic({ stage, reason, httpStatus } = {}) {
+  // Adapter emits only fixed diagnostic codes. Do not include receipt/order
+  // data, the raw provider response, credentials, or request details.
+  if (!/^(?:advance_shift|preflight_shift|advance_probe)$/u.test(stage ?? '') ||
+      !/^[a-z][a-z0-9_]{0,60}$/u.test(reason ?? '')) return;
+  console.info('checkbox_linked_verification', { stage, reason,
+    ...((Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599) ? { httpStatus } : {}) });
 }
 
 export function holdsLinkedCheckboxReceipt(order) {
@@ -192,18 +226,25 @@ export function planLinkedCheckout({ accepted, order, shipment, waybill }, { env
 
 // The carrier and hold must already be saved. All uncertain fiscal operations
 // remain reserved. Even an expired rollout never clears a hold or retries a POST.
-export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent }, {
+export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent, recovery }, {
   env = process.env, now = Date.now, store,
   sendAdvance = createCheckboxAdvanceReceipt, readAdvance = readCheckboxAdvanceReceipt,
-  sendProject = createCheckboxLinkedDeliveryProject
+  sendProject = createCheckboxLinkedDeliveryProject, probeAdvance = probeCheckboxAdvanceReceipt,
+  checkDuplicates = probeCheckboxRecovery, verifyRegister = verifyLinkedCheckoutRegister,
+  onDiagnostic = logLinkedShiftDiagnostic
 } = {}) {
   if (prepared?.kind !== 'prepared' || typeof readOrder !== 'function') return safe('not_selected');
   const { intent } = prepared;
   const selected = rollout(env, now());
   if (!selected || intent.start !== selected.start || intent.registerRef !== selected.registerRef) return safe('not_configured');
+  const recoveryActive = () => {
+    if (!recovery) return true;
+    const current = selectedLinkedRecovery(env, now());
+    return current?.ttn === intent.ttn && current.raw === recovery.raw && !closeWindow(now());
+  };
   const matchesGate = () => {
     const active = rollout(env, now());
-    return active?.start === selected.start && active.taxCode === selected.taxCode &&
+    return recoveryActive() && active?.start === selected.start && active.taxCode === selected.taxCode &&
       active.config.cashRegisterId === selected.config.cashRegisterId &&
       active.config.cashRegisterFiscalNumber === selected.config.cashRegisterFiscalNumber &&
       active.config.licenseKey === selected.config.licenseKey && active.config.cashierPin === selected.config.cashierPin;
@@ -213,6 +254,11 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent 
     const order = await readOrder(intent.orderId);
     if (!holdsLinkedCheckboxReceipt(order) || hash(order.checkboxDeliveryIntent) !== hash(intent)) return null;
     const plan = checkoutPlan(order, intent.senderPhone, selected.taxCode);
+    if (recovery) {
+      if (!plan || plan.prepaymentKopecks !== recovery.prepaymentKopecks || plan.codKopecks !== recovery.codKopecks ||
+          ![order.createdAt, order.prepaymentReceivedAt, intent.preparedAt].every(value =>
+            dateMs(value) !== null && dateMs(value) <= now() && kyivDay(dateMs(value)) === recovery.day)) return null;
+    }
     return plan && hash(plan) === intent.payloadHash ? plan : null;
   };
   let plan;
@@ -221,25 +267,61 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent 
 
   const journal = store ?? createCheckboxDeliveryLinkedAttemptStore({ lambdaEvent });
   const iso = () => new Date(now()).toISOString();
-  const owner = { ttn: intent.ttn, orderId: intent.orderId, attemptId: randomUUID() };
+  const owner = { ttn: intent.ttn, orderId: intent.orderId, attemptId: recovery?.originalAttemptId ?? randomUUID() };
   let step;
-  try { step = await journal.claimAdvance({ ...owner, startedAt: iso() }); }
-  catch { return safe('claim_unverified'); }
-  if (step?.kind !== 'claimed' || !step.etag) return safe(step?.kind === 'already_claimed' ? 'already_claimed' : 'claim_unverified');
   const beforeCreate = async () => {
     try { return Boolean(await loadPlan()) && matchesGate(); } catch { return false; }
   };
-  const base = { plan, config: selected.config, beforeCreate, timeoutMs: 5500 };
+  const base = { plan, config: selected.config, beforeCreate, timeoutMs: 5500, onDiagnostic };
 
-  let advance;
-  try { advance = await sendAdvance({ ...base,
-    acceptShiftOpenedAt: env.MIVA_CHECKBOX_LINKED_AUTO_OPEN === 'enabled' ? openedAt => fiscalDayMatches(openedAt, now()) : undefined,
-    // Complete a checkout started before 23:25, but do not begin an advance
-    // as the 23:30 auto-close approaches. The deferred link can still finish.
-    beforeCreate: async () => await beforeCreate() &&
-      (env.MIVA_CHECKBOX_LINKED_AUTO_OPEN !== 'enabled' || !closeWindow(now(), 29))
-  }); }
-  catch { return safe('advance_unknown'); }
+  let advance, advanceAlreadyRecorded = false;
+  if (recovery) {
+    let previous;
+    try { previous = await journal.read(intent.ttn); } catch { return safe('claim_unverified'); }
+    const record = previous?.record;
+    if (previous?.kind !== 'record' || !previous.etag || record?.orderId !== owner.orderId || record.attemptId !== owner.attemptId ||
+        record.advanceId !== plan.receiptId) return safe('claim_unverified');
+    if (record.state === 'created') return safe('created');
+    if (!['advance_reserved', 'advance_processing', 'advance_done'].includes(record.state)) return safe('project_unknown');
+    try { advance = await probeAdvance(base); } catch { return safe('recovery_receipt_unverified'); }
+    if (advance?.kind === 'advance_pending') return safe('advance_pending');
+    if (!['advance_absent', 'advance_confirmed'].includes(advance?.kind) || advance.receiptId !== plan.receiptId) return safe('recovery_receipt_unverified');
+    if (advance.kind === 'advance_absent' && (record.state !== 'advance_reserved' || record.advanceRecoveryReservedAt)) return safe('advance_unknown');
+    if (record.state === 'advance_done' && record.relationId !== advance.relationId) return safe('recovery_receipt_unverified');
+    let checked;
+    try { checked = await checkDuplicates({ ...base, since: businessDayStart(now()), now,
+      excludeReceiptId: advance.kind === 'advance_confirmed' ? advance.receiptId : undefined }); }
+    catch { return safe('recovery_history_unverified'); }
+    if (['possible_existing_project', 'possible_existing_receipt'].includes(checked?.kind)) return safe(checked.kind);
+    if (checked?.kind !== 'recovery_clear') return safe('recovery_history_unverified');
+    if (advance.kind === 'advance_absent') {
+      const readiness = await verifyRegister({ config: selected.config, timeoutMs: base.timeoutMs, onDiagnostic,
+        acceptShiftOpenedAt: openedAt => fiscalDayMatches(openedAt, now()) });
+      if (readiness?.kind !== 'register_ready') return safe(readiness?.kind ?? 'shift_unverified');
+      if (!await beforeCreate()) return safe('order_unverified');
+      try { step = await journal.reserveAdvanceRecovery({ ...owner, etag: previous.etag, reservedAt: iso() }); }
+      catch { return safe('claim_unverified'); }
+      if (step?.kind !== 'recovery_reserved' || !step.etag) return safe('claim_unverified');
+      advance = null;
+    } else {
+      step = previous;
+      advanceAlreadyRecorded = record.state === 'advance_done';
+    }
+  } else {
+    try { step = await journal.claimAdvance({ ...owner, startedAt: iso() }); }
+    catch { return safe('claim_unverified'); }
+    if (step?.kind !== 'claimed' || !step.etag) return safe(step?.kind === 'already_claimed' ? 'already_claimed' : 'claim_unverified');
+  }
+  if (!advance) {
+    try { advance = await sendAdvance({ ...base,
+      acceptShiftOpenedAt: (recovery || env.MIVA_CHECKBOX_LINKED_AUTO_OPEN === 'enabled')
+        ? openedAt => fiscalDayMatches(openedAt, now()) : undefined,
+      // Complete a checkout started before 23:25, but do not begin an advance
+      // as the 23:30 auto-close approaches. The deferred link can still finish.
+      beforeCreate: async () => await beforeCreate() &&
+        (env.MIVA_CHECKBOX_LINKED_AUTO_OPEN !== 'enabled' || !closeWindow(now(), 29))
+    }); } catch { return safe('advance_unknown'); }
+  }
   if (['not_configured', 'invalid_project', 'invalid_plan', 'register_unverified', 'auth_failed', 'shift_unverified', 'shift_stale', 'tax_unverified', 'not_sent'].includes(advance?.kind)) {
     return safe(advance.kind);
   }
@@ -253,10 +335,12 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent 
     if (advance?.kind !== 'advance_confirmed') return safe('advance_pending');
   }
   if (advance?.kind !== 'advance_confirmed' || advance.receiptId !== plan.receiptId || !RELATION.test(advance.relationId ?? '')) return safe('advance_unknown');
-  try { step = await journal.confirmAdvance({ ...owner, etag: step.etag,
-    receiptId: advance.receiptId, relationId: advance.relationId, confirmedAt: iso() }); }
-  catch { return safe('advance_confirmed_project_not_sent'); }
-  if (step?.kind !== 'advance_done' || !step.etag) return safe('advance_confirmed_project_not_sent');
+  if (!advanceAlreadyRecorded) {
+    try { step = await journal.confirmAdvance({ ...owner, etag: step.etag,
+      receiptId: advance.receiptId, relationId: advance.relationId, confirmedAt: iso() }); }
+    catch { return safe('advance_confirmed_project_not_sent'); }
+    if (step?.kind !== 'advance_done' || !step.etag) return safe('advance_confirmed_project_not_sent');
+  }
 
   try { if (!await loadPlan()) return safe('advance_confirmed_project_not_sent'); }
   catch { return safe('advance_confirmed_project_not_sent'); }
@@ -275,6 +359,20 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent 
     const completed = await journal.confirmProject({ ...owner, etag: step.etag, projectId: project.projectId, createdAt: iso() });
     return safe(completed?.kind === 'created' ? 'created' : 'project_unknown');
   } catch { return safe('project_unknown'); }
+}
+
+export async function recoverLinkedCheckout({ readOrder, lambdaEvent }, options = {}) {
+  const { env = process.env, now = Date.now } = options;
+  const recovery = selectedLinkedRecovery(env, now());
+  if (!recovery) return safe('not_selected');
+  if (typeof readOrder !== 'function') return safe('order_unverified');
+  const store = options.store ?? createCheckboxDeliveryLinkedAttemptStore({ lambdaEvent });
+  const previous = await store.read(recovery.ttn);
+  if (previous?.kind !== 'record' || !previous.record || !ORDER_ID.test(previous.record.orderId)) return safe('claim_unverified');
+  const order = await readOrder(previous.record.orderId);
+  if (!holdsLinkedCheckboxReceipt(order) || order.ttn !== recovery.ttn) return safe('order_unverified');
+  return registerLinkedCheckout({ prepared: { kind: 'prepared', intent: order.checkboxDeliveryIntent }, readOrder, lambdaEvent,
+    recovery: { ...recovery, originalAttemptId: previous.record.attemptId } }, { ...options, store });
 }
 
 const MESSAGES = {

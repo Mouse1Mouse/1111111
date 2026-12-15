@@ -10,6 +10,7 @@ const ATTEMPT = '47eb60d7-ecdd-42e5-b734-8d27474f542a';
 const OTHER_ATTEMPT = '018b05e9-26ce-4a14-9e0c-14d213773ce8';
 const PROJECT = '13beac88-eea8-4865-bcf9-ad1f32a8358a';
 const START = '2026-01-02T03:04:05.000Z';
+const RECOVERY = '2026-01-02T03:04:05.500Z';
 const OBSERVED = '2026-01-02T03:04:06.000Z';
 const DONE = '2026-01-02T03:04:07.000Z';
 const PROJECT_STARTED = '2026-01-02T03:04:08.000Z';
@@ -168,6 +169,69 @@ test('strong CAS advances processing to confirmed link to a single linked-projec
   assert.equal(new Set(writes(db).filter(c => c.ifMatch).map(c => c.ifMatch)).size, 4);
 });
 
+test('one recovery claimant can win the original reservation revision, and later transitions preserve its timestamp', async () => {
+  const db = fixture();
+  const reserved = await db.store.claimAdvance(attempt);
+  const observed = await db.store.read(TTN);
+  assert.equal(observed.record.advanceRecoveryReservedAt, undefined);
+  const requests = await Promise.all([
+    db.store.reserveAdvanceRecovery(args(observed, { reservedAt: RECOVERY })),
+    db.store.reserveAdvanceRecovery(args(observed, { reservedAt: OBSERVED }))
+  ]);
+  assert.deepEqual(requests.map(x => x.kind).sort(), ['recovery_reserved', 'unverified']);
+  const recovery = requests.find(x => x.kind === 'recovery_reserved');
+  const recoveryAt = recovery.record.advanceRecoveryReservedAt;
+  assert.ok([RECOVERY, OBSERVED].includes(recoveryAt));
+  assert.equal(recovery.record.state, 'advance_reserved');
+  assert.equal(recovery.record.attemptId, reserved.record.attemptId);
+  assert.equal(recovery.record.advanceId, reserved.record.advanceId);
+  assert.notEqual(recovery.etag, reserved.etag);
+  assert.deepEqual(await db.store.reserveAdvanceRecovery(args(recovery, { reservedAt: PROJECT_STARTED })), { kind: 'unverified' });
+  assert.deepEqual(await db.store.confirmAdvance(replyAdvance(reserved)), { kind: 'unverified' });
+  assert.deepEqual(await db.store.confirmAdvance(replyAdvance(recovery, { confirmedAt: START })), { kind: 'unverified' });
+  const pending = await db.store.markAdvanceProcessing(args(recovery, { receiptId: recovery.record.advanceId, observedAt: OBSERVED }));
+  assert.equal(pending.kind, 'advance_processing');
+  assert.equal(pending.record.advanceRecoveryReservedAt, recoveryAt);
+  const done = await db.store.confirmAdvance(replyAdvance(pending));
+  const project = await db.store.claimProject(args(done, { startedAt: PROJECT_STARTED }));
+  const created = await db.store.confirmProject(args(project, { projectId: PROJECT, createdAt: CREATED }));
+  assert.equal(created.kind, 'created');
+  assert.equal(created.record.advanceRecoveryReservedAt, recoveryAt);
+  assert.equal(created.record.advanceId, reserved.record.advanceId);
+  const final = await db.store.read(TTN);
+  assert.deepEqual(final, { kind: 'record', record: created.record, etag: created.etag });
+  assert.deepEqual(await db.store.reserveAdvanceRecovery(args(final, { reservedAt: CREATED })), { kind: 'unverified' });
+});
+
+test('recovery cannot change ownership, revive pending advances, or restore a claim after losing a commit acknowledgement', async () => {
+  const db = fixture();
+  const reserved = await db.store.claimAdvance(attempt);
+  const baseline = writes(db).length;
+  for (const patch of [{ orderId: 'OTHER' }, { attemptId: OTHER_ATTEMPT }, { etag: 'wrong' },
+    { ttn: '20450000000012' }, { reservedAt: START }, { reservedAt: '2026-01-02T03:04:04.000Z' },
+    { reservedAt: '2026-01-02T03:04:06Z' }, { reservedAt: undefined }]) {
+    assert.deepEqual(await db.store.reserveAdvanceRecovery(args(reserved, { reservedAt: RECOVERY, ...patch })), { kind: 'unverified' });
+  }
+  assert.equal(writes(db).length, baseline);
+  db.intercept = (call, rows) => {
+    if (call.phase !== 'blob' || call.method !== 'PUT') return undefined;
+    assert.equal(call.ifMatch, reserved.etag);
+    rows.set(call.path, { text: call.body, etag: '"lost-recovery-ack"' });
+    throw Error('private upstream text must not escape');
+  };
+  assert.deepEqual(await db.store.reserveAdvanceRecovery(args(reserved, { reservedAt: RECOVERY })), { kind: 'unverified' });
+  db.intercept = null;
+  const nowReserved = await db.store.read(TTN);
+  assert.equal(nowReserved.record.advanceRecoveryReservedAt, RECOVERY);
+  assert.deepEqual(await db.store.reserveAdvanceRecovery(args(nowReserved, { reservedAt: OBSERVED })), { kind: 'unverified' });
+  assert.equal(writes(db).length, baseline + 1);
+
+  const other = await db.store.claimAdvance({ ...attempt, ttn: '20450000000012' });
+  const pending = await db.store.markAdvanceProcessing(args(other, { receiptId: other.record.advanceId, observedAt: OBSERVED }));
+  assert.equal(pending.kind, 'advance_processing');
+  assert.deepEqual(await db.store.reserveAdvanceRecovery(args(pending, { reservedAt: DONE })), { kind: 'unverified' });
+});
+
 test('wrong object, stage, receipt or relation, stale revision, or reversed time cannot mutate durable state', async () => {
   const db = fixture();
   const reserved = await db.store.claimAdvance(attempt);
@@ -250,6 +314,10 @@ test('proof requires real signed responses, not faulty SDK modified=true, stale 
     JSON.stringify({ ...claimed.record, advanceId: PROJECT }),
     JSON.stringify({ ...claimed.record, ttn: '20450000000012' }),
     JSON.stringify({ ...claimed.record, private: 'do not retain extras' }),
+    JSON.stringify({ ...claimed.record, advanceRecoveryReservedAt: START }),
+    JSON.stringify({ ...claimed.record, advanceRecoveryReservedAt: '2026-01-02T03:04:06Z' }),
+    JSON.stringify({ ...claimed.record, state: 'advance_processing', advanceRecoveryReservedAt: DONE,
+      advanceObservedAt: OBSERVED, receiptId: claimed.record.advanceId }),
     JSON.stringify({ ...claimed.record, state: 'advance_done', receiptId: claimed.record.advanceId }),
     '{"state":"advance_reserved","state":"advance_done"}'
   ]) {

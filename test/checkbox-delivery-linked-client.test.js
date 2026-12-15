@@ -4,6 +4,8 @@ import {
   buildCheckboxLinkedDeliveryPlan as build,
   createCheckboxAdvanceReceipt as advance,
   readCheckboxAdvanceReceipt as read,
+  probeCheckboxAdvanceReceipt as probe,
+  probeCheckboxRecovery as probeRecovery,
   createCheckboxLinkedDeliveryProject as link,
   verifyLinkedCheckoutRegister as checkRegister
 } from '../netlify/lib/checkbox-delivery-linked-client.js';
@@ -55,6 +57,8 @@ const paths = {
   shift: '/api/v1/cashier/shift',
   advance: '/api/v1/prepayment-receipts',
   receipt: `/api/v1/receipts/${receiptId}`,
+  receiptList: '/api/v1/receipts/search',
+  projectList: '/api/v1/ettn',
   chain: `/api/v1/prepayment-receipts/${relationId}`,
   project: '/api/v1/ettn/prepayment'
 };
@@ -206,6 +210,39 @@ test('enabled preflight and advance reject a stale or unproven previously opened
   assert.deepEqual(await execute(advance, createAdvance, { acceptShiftOpenedAt: autoOpen.acceptOpenedAt }), ready);
 });
 
+test('active pinned cashier shift overrides only a literal stale register hint with fresh fiscal day proof', async () => {
+  const pinned = { ...proofConfig, cashRegisterFiscalNumber: registerFiscalNumber };
+  const acceptShiftOpenedAt = date => date === timestamp;
+  const diagnostics = [];
+  const fake = openingProvider();
+  const options = { config: pinned, acceptShiftOpenedAt, onDiagnostic: item => diagnostics.push(item) };
+  assert.deepEqual(await execute(checkRegister, fake, options), { kind: 'register_ready' });
+  assert.deepEqual(await execute(advance, fake, options), ready);
+  assert.deepEqual(callPaths(fake), [paths.register, paths.login, paths.shift, paths.register, paths.login, paths.shift, paths.advance]);
+  assert.deepEqual(diagnostics, [{ stage: 'preflight_shift', reason: 'stale_register_hint_overruled' },
+    { stage: 'advance_shift', reason: 'stale_register_hint_overruled' }]);
+  for (const [responses, kind] of [
+    [{ [paths.register]: () => Response.json({ ...openingRegister, has_shift: undefined }) }, 'shift_unverified'],
+    [{ [paths.register]: () => Response.json({ ...openingRegister, offline_mode: true }) }, 'shift_unverified'],
+    [{ [paths.shift]: () => Response.json({ ...openProof, status: 'CLOSED' }) }, 'shift_unverified'],
+    [{ [paths.shift]: () => Response.json({ ...openProof, closed_at: timestamp }) }, 'shift_unverified'],
+    [{ [paths.shift]: () => Response.json({ ...openProof, cash_register: { ...openProof.cash_register, active: false } }) }, 'shift_unverified'],
+    [{ [paths.shift]: () => Response.json({ ...openProof, cash_register: { ...openProof.cash_register, fiscal_number: '1111111111' } }) }, 'shift_unverified'],
+    [{ [paths.shift]: () => Response.json({ ...openProof, opened_at: '2026-12-13T23:59:59Z' }) }, 'shift_stale'],
+    [{ [paths.shift]: () => Response.json({ ...openProof, taxes: [] }) }, 'tax_unverified'],
+    [{ [paths.shift]: () => Response.json({ message: 'do not expose provider data' }, { status: 429 }) }, 'shift_unverified'],
+    [{ [paths.shift]: () => { throw new Error('do not expose transport data'); } }, 'shift_unverified']
+  ]) {
+    const failed = openingProvider(responses);
+    assert.deepEqual(await execute(advance, failed, options), { kind, receiptId });
+    assert.equal(failed.calls.some(call => call.path === paths.advance), false);
+    assert.equal(openingWrites(failed).length, 0);
+  }
+  assert.ok(diagnostics.some(item => item.reason === 'cashier_shift_http' && item.httpStatus === 429));
+  assert.ok(diagnostics.some(item => item.reason === 'cashier_shift_transport'));
+  assert.doesNotMatch(JSON.stringify(diagnostics), /do not expose|synthetic.jwt|example-license/);
+});
+
 test('prepayment body uses the original goods at total, only the advance via exact CASHLESS IBAN label, and supplied UUID', () => {
   assert.deepEqual(plan.advanceBody, {
     id: receiptId, ettn: ttn, payments: [{ type: 'CASHLESS', value: 20000, label: 'З поточного рахунку' }],
@@ -291,6 +328,77 @@ test('pending advance can be read by deterministic ID, without writing or relyin
   assert.deepEqual(await execute(read, success), ready);
   assert.equal(success.calls[2].method, 'GET');
   assert.deepEqual(callPaths(success), [paths.register, paths.login, paths.receipt]);
+});
+
+test('exact receipt probe distinguishes authenticated coded 404 absence from arbitrary responses', async () => {
+  for (const [response, result] of [
+    [() => Response.json({ code: 'base.not_found', message: 'synthetic absence' }, { status: 404 }),
+      { kind: 'advance_absent', receiptId }],
+    [() => Response.json({ detail: 'Not Found' }, { status: 404 }), { kind: 'outcome_unknown', receiptId }],
+    [() => Response.json({ code: 'receipt.other_code', message: 'synthetic' }, { status: 404 }), { kind: 'outcome_unknown', receiptId }],
+    [() => Response.json({ code: 'base.not_found', message: 'synthetic' }, { status: 500 }), { kind: 'outcome_unknown', receiptId }],
+    [() => new Response('<html>not found</html>', { status: 404 }), { kind: 'outcome_unknown', receiptId }],
+    [() => Response.json({ code: 'base.not_found', message: 'synthetic' }, { status: 401 }), { kind: 'auth_failed', receiptId }],
+    [() => Response.json({}, { status: 403 }), { kind: 'auth_failed', receiptId }],
+    [() => Response.json({}, { status: 429 }), { kind: 'advance_pending', receiptId }],
+    [() => Response.json(fiscalReceipt), ready],
+    [() => Response.json({ ...fiscalReceipt, cash_register_id: projectId }), { kind: 'outcome_unknown', receiptId }],
+    [() => new Promise(() => {}), { kind: 'outcome_unknown', receiptId }]
+  ]) {
+    const fake = provider({ [paths.receipt]: response });
+    assert.deepEqual(await execute(probe, fake, { timeoutMs: 120 }), result);
+    assert.deepEqual(callPaths(fake), [paths.register, paths.login, paths.receipt]);
+    assert.equal(fake.calls[2].headers.Authorization, `Bearer ${token}`);
+    assert.equal(fake.calls[2].method, 'GET');
+  }
+});
+
+test('recovery duplicate probe is read-only and fails closed on incomplete pages, another receipt, or linked project', async () => {
+  const since = '2026-12-14T22:00:00.000Z';
+  const now = Date.parse('2026-12-15T12:25:00.000Z');
+  const emptyReceipts = { meta: { limit: 100, offset: 0 }, results: [] };
+  const recoveryProvider = overrides => provider({ [paths.receiptList]: () => Response.json(emptyReceipts),
+    [paths.projectList]: () => Response.json([]), ...overrides });
+  const scopedProject = { ...project, dateCreated: since };
+  const matchingReceipt = { ...fiscalReceipt, id: projectId };
+  const args = { since, now };
+  const checked = recoveryProvider();
+  assert.deepEqual(await execute(probeRecovery, checked, args), { kind: 'recovery_clear' });
+  assert.deepEqual(callPaths(checked), [paths.register, paths.login, paths.projectList, paths.receiptList]);
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(checked.calls[2].search)),
+    { provider: 'novapost', date_from: since, limit: '100', offset: '0' });
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(checked.calls[3].search)),
+    { cash_register_id: registerId, from_date: since, self_receipts: 'false', limit: '100', offset: '0' });
+  assert.ok(checked.calls.slice(2).every(call => call.method === 'GET'));
+  for (const [responses, kind] of [
+    [{ [paths.projectList]: () => Response.json([scopedProject]) }, 'possible_existing_project'],
+    [{ [paths.projectList]: () => Response.json([{ ...scopedProject, cashRegister: { id: projectId } }]) }, 'possible_existing_project'],
+    [{ [paths.projectList]: () => Response.json(new Array(100).fill(scopedProject)) }, 'recovery_unverified'],
+    [{ [paths.projectList]: () => Response.json({ results: [] }) }, 'recovery_unverified'],
+    [{ [paths.receiptList]: () => Response.json({ ...emptyReceipts, results: [matchingReceipt] }) }, 'possible_existing_receipt'],
+    [{ [paths.receiptList]: () => Response.json({ ...emptyReceipts, results: [{ ...matchingReceipt, status: 'CREATED' }] }) }, 'possible_existing_receipt'],
+    [{ [paths.receiptList]: () => Response.json({ ...emptyReceipts, results: [{ ...matchingReceipt,
+      total_sum: 175000, total_payment: 175000 }] }) }, 'possible_existing_receipt'],
+    [{ [paths.receiptList]: () => Response.json({ ...emptyReceipts, results: [{ ...matchingReceipt, cash_register_id: projectId }] }) }, 'recovery_unverified'],
+    [{ [paths.receiptList]: () => Response.json({ ...emptyReceipts, meta: { ...emptyReceipts.meta, total_items: 1 } }) }, 'recovery_unverified'],
+    [{ [paths.receiptList]: () => Response.json({}, { status: 403 }) }, 'recovery_unverified']
+  ]) {
+    const fake = recoveryProvider(responses);
+    assert.deepEqual(await execute(probeRecovery, fake, args), { kind });
+    assert.equal(fake.calls.some(call => call.path === paths.advance || call.path === paths.project), false);
+  }
+  for (const bad of [{ since: '2026-12-14T00:00:00.000Z' }, { since: '2026-12-14T22:00:00.001Z' },
+    { excludeReceiptId: projectId }, { excludeReceiptId: null }]) {
+    const fake = recoveryProvider();
+    assert.deepEqual(await execute(probeRecovery, fake, { ...args, ...bad }), { kind: 'recovery_unverified' });
+    assert.equal(fake.calls.length, 0);
+  }
+  const exclude = recoveryProvider({ [paths.receiptList]: () => Response.json({ ...emptyReceipts, results: [fiscalReceipt] }) });
+  assert.deepEqual(await execute(probeRecovery, exclude, { ...args, excludeReceiptId: receiptId }), { kind: 'recovery_clear' });
+  assert.deepEqual(callPaths(exclude), [paths.register, paths.login, paths.receipt, paths.projectList, paths.receiptList]);
+  const unsafeExclusion = recoveryProvider({ [paths.receipt]: () => Response.json({ ...fiscalReceipt, status: 'CREATED' }) });
+  assert.deepEqual(await execute(probeRecovery, unsafeExclusion, { ...args, excludeReceiptId: receiptId }), { kind: 'recovery_unverified' });
+  assert.deepEqual(callPaths(unsafeExclusion), [paths.register, paths.login, paths.receipt]);
 });
 
 test('optional read-only polling reuses auth, checks only the exact receipt ID, and stops after two delays', async () => {
