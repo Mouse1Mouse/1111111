@@ -230,9 +230,9 @@ test('prepares an idempotent Checkbox fiscal draft only after all payments are c
   assert.match(formatFiscalReceiptDraftHtml(prepared), /MIVA-BED-200/);
 });
 
-test('contains the complete unique 23-item SOTA catalog', () => {
-  assert.equal(SOTA_PRODUCT_CATALOG.length, 23);
-  assert.equal(new Set(SOTA_PRODUCT_CATALOG.map((item) => item.sku)).size, 23);
+test('contains the complete unique 24-item SOTA catalog', () => {
+  assert.equal(SOTA_PRODUCT_CATALOG.length, 24);
+  assert.equal(new Set(SOTA_PRODUCT_CATALOG.map((item) => item.sku)).size, 24);
   assert.equal(SOTA_PRODUCT_CATALOG.every((item) => item.unit === 'шт'), true);
   assert.equal(SOTA_PRODUCT_CATALOG.every((item) => item.group === 'Постіль'), true);
   assert.equal(getCatalogProduct('MIVA-PILLOWCASE-50X70').price, 350);
@@ -295,6 +295,31 @@ test('creates separate fiscal lines for a bedding set and fitted sheet', () => {
   ]);
   assert.deepEqual(result.items.map((item) => item.totalAmount), [1850, 450]);
   assert.equal(result.status, 'matched');
+});
+
+test('matches one extra pillowcase without double-counting the standard pillowcases', () => {
+  const summary = 'комплект постільної білизни, Євро Двоспальний, «смарагд+бордо»; наволочки (2 шт), 70/70; додаткова наволочка, 50/70, 1 шт';
+  const result = matchOrderSummaryToCatalog(summary, 2025);
+  assert.deepEqual(result.items.map(x => [x.sku, x.quantity, x.unitPrice]), [
+    ['MIVA-BED-EURO-2', 1, 1850], ['MIVA-PILLOWCASE-SINGLE-50X70', 1, 175]
+  ]);
+  assert.equal(result.status, 'matched');
+  assert.equal(matchOrderSummaryToCatalog(summary, 1850).status, 'needs_review');
+  assert.equal(matchOrderSummaryToCatalog('Комплект Євро двоспальний, смарагд+бордо, наволочки 70/70', 1850).status, 'matched');
+});
+
+test('matches explicitly sized add-ons and fails closed for ambiguous, missing or unsupported prices', () => {
+  const summary = 'Комплект Євро двоспальний; додаткові наволочки 50/70, 2 шт; плюс окрема підковдра 145×220; додаткове простирадло 200×220';
+  // An explicit catalog item after plus is supported; unrecognized wording
+  // cannot make the arithmetic count an unrecognized product.
+  const result = matchOrderSummaryToCatalog(summary.replace('плюс окрема ', 'плюс '), 3700);
+  assert.deepEqual(result.items.map(x => x.totalAmount), [1850, 350, 800, 700]);
+  assert.equal(result.status, 'matched');
+  for (const [extra, amount] of [
+    ['додаткова наволочка 50/70 або 70/70', 2025], ['додаткова наволочка 70/70, 1 шт', 2050],
+    ['додаткові наволочки 50/70', 2025], ['додатковий рушник', 1850],
+    ['додаткова наволочка 50/70, 1.5 шт', 2025]
+  ]) assert.equal(matchOrderSummaryToCatalog(`Комплект Євро двоспальний; ${extra}`, amount).status, 'needs_review', extra);
 });
 
 test('requires review for unknown merchandise while preserving the receipt total', () => {

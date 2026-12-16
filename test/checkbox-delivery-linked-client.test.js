@@ -287,6 +287,17 @@ test('prepayment body uses the original goods at total, only the advance via exa
     { phone: '380000000000' });
 });
 
+test('linked advance for a set and extra single pillowcase preserves both goods and the exact COD', () => {
+  const withExtra = build({ ...input, order: { ...order, totalAmount: 2025, codAmount: 1825,
+    itemsSummary: 'Комплект постільної білизни Євро двоспальний; наволочки (2 шт), 70/70; додаткова наволочка 50/70, 1 шт' } });
+  assert.equal(withExtra.codKopecks, 182500);
+  assert.equal(withExtra.advanceBody.ettn, ttn);
+  assert.deepEqual(withExtra.advanceBody.goods.map(x => [x.good.code, x.good.price, x.quantity]),
+    [['MIVA-BED-EURO-2', 185000, 1000], ['MIVA-PILLOWCASE-SINGLE-50X70', 17500, 1000]]);
+  assert.deepEqual(withExtra.advanceBody.payments, [{ type: 'CASHLESS', value: 20000, label: 'З поточного рахунку' }]);
+  assert.equal(withExtra.advanceBody.delivery, undefined);
+});
+
 test('one advance write occurs only after verifying cashier, licensed active register and open shift tax', async () => {
   const fake = provider();
   assert.deepEqual(await execute(advance, fake), ready);

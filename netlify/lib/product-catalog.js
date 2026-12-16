@@ -1,6 +1,6 @@
 import { cleanText } from './order-core.js';
 
-export const PRODUCT_CATALOG_VERSION = '2026-11-24';
+export const PRODUCT_CATALOG_VERSION = '2026-12-16';
 
 const product = (sku, name, price, kind, size, aliases = []) => Object.freeze({
   sku,
@@ -39,6 +39,7 @@ export const SOTA_PRODUCT_CATALOG = Object.freeze([
 
   product('MIVA-PILLOWCASE-50X70', 'Наволочки — 50×70 см', 350, 'pillowcase', '50x70'),
   product('MIVA-PILLOWCASE-70X70', 'Наволочки — 70×70 см', 400, 'pillowcase', '70x70'),
+  product('MIVA-PILLOWCASE-SINGLE-50X70', 'Наволочка (1 шт) — 50×70 см', 175, 'pillowcase_single', '50x70'),
 
   product('MIVA-SHEET-FITTED-80X200X20', 'Простирадло на резинці — 80×200×20 см', 250, 'fitted_sheet', '80x200x20'),
   product('MIVA-SHEET-FITTED-120X200X20', 'Простирадло на резинці — 120×200×20 см', 250, 'fitted_sheet', '120x200x20'),
@@ -155,6 +156,42 @@ function recognizedKinds(text) {
   };
 }
 
+// Standard pillowcases described with the set are part of its price. Only an
+// explicit add-on gets a separate fiscal line; never infer its price from a
+// leftover amount or use the base set's pillowcase size for the add-on.
+const ADD_ON_MARKER = /(?:^|[\s;,.])додатков(?:а|ої|у|е|ий|і|их|о)(?=\s)|(?:^|[\s;,.])(?:плюс|окремо)(?=\s+(?:наволоч|підковдр|простирад))|\s*\+\s*(?=наволоч|підковдр|простирад)/gu;
+const ADD_ON_QUANTITY = /(?:^|[^\d.-])(\d+)\s*(?:шт|од)(?=[\s.,;)]|$)/gu;
+
+function findExplicitAddOn(part) {
+  const kinds = recognizedKinds(part);
+  const type = ['fittedSheet', 'duvet', 'pillowcase', 'flatSheet'].filter(kind => kinds[kind]);
+  // A separator in a product name may not quietly turn another set or an
+  // unknown product into one of the known additional articles.
+  if (type.length !== 1 || kinds.bedSet || /\d[.,]\d+\s*(?:шт|од)/u.test(part)) return null;
+  const counts = [...part.matchAll(ADD_ON_QUANTITY)].map(m => Number(m[1]));
+  if (counts.length > 1 || counts.some(q => q < 1 || q > 99)) return null;
+  let quantity = counts[0] ?? 1;
+  let item;
+  if (kinds.pillowcase) {
+    if (!counts.length && /наволочки|наволочок/u.test(part)) return null;
+    item = findSizedProduct(part, 'pillowcase_single');
+    if (!item && quantity === 2) {
+      // The catalog has a 70×70 pair, but does not yet have a verified
+      // individually priced 70×70 article. Never invent that unit price.
+      item = findSizedProduct(part, 'pillowcase');
+      quantity = 1;
+    }
+  } else {
+    const kind = kinds.fittedSheet ? 'fitted_sheet' : kinds.duvet ? 'duvet' : 'flat_sheet';
+    item = findSizedProduct(part, kind);
+  }
+  if (!item) return null;
+  const sizes = [...part.matchAll(/\d+\s*x\s*\d+(?:\s*x\s*\d+)?/gu)]
+    .map(m => m[0].replace(/\s/gu, ''));
+  if (sizes.length !== 1 || sizes[0] !== item.size) return null;
+  return fiscalLine(item, quantity);
+}
+
 export function getCatalogProduct(sku) {
   return CATALOG_BY_SKU.get(cleanText(sku, 80)) || null;
 }
@@ -162,40 +199,49 @@ export function getCatalogProduct(sku) {
 export function matchOrderSummaryToCatalog(itemsSummary, totalAmount) {
   const source = cleanText(itemsSummary, 1200);
   const text = normalize(source);
-  const kinds = recognizedKinds(text);
+  const [baseText, ...extras] = text.split(ADD_ON_MARKER);
+  const kinds = recognizedKinds(baseText);
+  // The explicit product phrase belongs to the add-on only when it follows
+  // a named base item (e.g. a fitted sheet sold on its own still works).
+  const hasBase = Object.values(kinds).some(Boolean);
+  const base = hasBase ? baseText : text;
+  const baseKinds = hasBase ? kinds : recognizedKinds(text);
+  const extraLines = hasBase ? extras.map(findExplicitAddOn) : [];
+  const unresolvedExtra = extraLines.some(line => !line);
   const matches = [];
   const warnings = [];
 
   let fittedSheet = null;
-  if (kinds.fittedSheet) {
-    fittedSheet = findSizedProduct(text, 'fitted_sheet') ||
+  if (baseKinds.fittedSheet) {
+    fittedSheet = findSizedProduct(base, 'fitted_sheet') ||
       CATALOG_BY_SKU.get('MIVA-SHEET-FITTED-CUSTOM');
   }
 
-  if (kinds.bedSet) {
-    const bedSet = findBedSet(text, totalAmount, Boolean(fittedSheet));
-    if (bedSet) matches.push(fiscalLine(bedSet, explicitQuantity(text, 'комплект')));
+  if (baseKinds.bedSet) {
+    const bedSet = findBedSet(base, totalAmount, Boolean(fittedSheet) || extraLines.length > 0);
+    if (bedSet) matches.push(fiscalLine(bedSet, explicitQuantity(base, 'комплект')));
   }
 
   if (fittedSheet) {
-    matches.push(fiscalLine(fittedSheet, explicitQuantity(text, '(?:резин|гумц|простирад)')));
+    matches.push(fiscalLine(fittedSheet, explicitQuantity(base, '(?:резин|гумц|простирад)')));
   }
 
-  if (!kinds.bedSet && !fittedSheet) {
-    if (kinds.duvet) {
-      const item = findSizedProduct(text, 'duvet');
-      if (item) matches.push(fiscalLine(item, explicitQuantity(text, '(?:підковдр|пододеяльник)')));
-    } else if (kinds.pillowcase) {
-      const item = findSizedProduct(text, 'pillowcase');
+  if (!baseKinds.bedSet && !fittedSheet) {
+    if (baseKinds.duvet) {
+      const item = findSizedProduct(base, 'duvet');
+      if (item) matches.push(fiscalLine(item, explicitQuantity(base, '(?:підковдр|пододеяльник)')));
+    } else if (baseKinds.pillowcase) {
+      const single = /наволочка(?=[\s\-(),.;]|$)/u.test(base);
+      const item = findSizedProduct(base, single ? 'pillowcase_single' : 'pillowcase');
       if (item) matches.push(fiscalLine(item, 1));
-    } else if (kinds.flatSheet) {
-      const item = findSizedProduct(text, 'flat_sheet');
-      if (item) matches.push(fiscalLine(item, explicitQuantity(text, 'простирад')));
+    } else if (baseKinds.flatSheet) {
+      const item = findSizedProduct(base, 'flat_sheet');
+      if (item) matches.push(fiscalLine(item, explicitQuantity(base, 'простирад')));
     }
   }
 
   const total = Math.round(Number(totalAmount) * 100) / 100;
-  if (!matches.length) {
+  if (!matches.length || (baseKinds.bedSet && !matches.some(item => item.sku.startsWith('MIVA-BED-')))) {
     const fallback = CATALOG_BY_SKU.get('MIVA-BED-CUSTOM');
     warnings.push('Товар не вдалося однозначно зіставити з каталогом СОТА — потрібна перевірка менеджера.');
     return {
@@ -209,6 +255,8 @@ export function matchOrderSummaryToCatalog(itemsSummary, totalAmount) {
     };
   }
 
+  matches.push(...extraLines.filter(Boolean));
+  if (unresolvedExtra) warnings.push('Додатковий товар не вдалося однозначно зіставити з каталогом — потрібна перевірка менеджера.');
   let items = matches;
   let itemsTotal = Math.round(items.reduce((sum, item) => sum + item.totalAmount, 0) * 100) / 100;
   const customIndex = items.findIndex((item) =>
@@ -234,7 +282,7 @@ export function matchOrderSummaryToCatalog(itemsSummary, totalAmount) {
 
   return {
     catalogVersion: PRODUCT_CATALOG_VERSION,
-    status: reconciled ? 'matched' : 'needs_review',
+    status: reconciled && !unresolvedExtra ? 'matched' : 'needs_review',
     items,
     warnings
   };
