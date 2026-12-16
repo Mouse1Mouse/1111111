@@ -6,7 +6,7 @@ import { claimLinkedShiftOpen } from './nova-poshta-claim.js';
 import { ORDER_STATUSES, markPrepaymentReceived } from './order-core.js';
 import {
   buildCheckboxLinkedDeliveryPlan, createCheckboxAdvanceReceipt, createCheckboxLinkedDeliveryProject,
-  probeCheckboxAdvanceReceipt, probeCheckboxRecovery, readCheckboxAdvanceReceipt, verifyLinkedCheckoutRegister
+  probeCheckboxAdvanceReceipt, probeCheckboxProjectRecovery, probeCheckboxRecovery, readCheckboxAdvanceReceipt, verifyLinkedCheckoutRegister
 } from './checkbox-delivery-linked-client.js';
 import { checkboxDeliveryAdvanceId, createCheckboxDeliveryLinkedAttemptStore } from './checkbox-delivery-linked-attempt.js';
 
@@ -20,6 +20,9 @@ const safe = kind => ({ kind });
 const operatorStatuses = new Set([ORDER_STATUSES.READY_TO_SHIP, ORDER_STATUSES.AWAITING_PREPAYMENT]);
 const SHIFT_NAMESPACE = Buffer.from('4683e38a497852808a9b8cb6b5b07701', 'hex');
 const RECOVERY_MAX_MS = 30 * 60 * 1000;
+const PROJECT_RECOVERY_MIN_AGE_MS = 60 * 1000;
+const PROJECT_RETRY_COOLDOWN_MS = 3 * 60 * 1000;
+const PROJECT_RETRY_MAX_MS = 60 * 60 * 1000;
 
 export function linkedRegisterShiftKey(registerRef, now) {
   if ((!FISCAL_NUMBER.test(registerRef ?? '') && !UUID.test(registerRef ?? '')) || !Number.isFinite(now)) return null;
@@ -55,12 +58,15 @@ function dateMs(value) {
 export function selectedLinkedRecovery(env, now) {
   if (env.CONTEXT !== undefined && env.CONTEXT !== 'production') return null;
   const raw = env.MIVA_CHECKBOX_LINKED_RECOVERY;
-  const parts = /^([0-9]{14})@([1-9][0-9]{0,8})@([1-9][0-9]{0,8})@([^@]{24})$/u.exec(raw ?? '');
-  if (!parts) return null;
-  const [, ttn, advance, cod, expiry] = parts;
+  const project = /^project@([0-9]{14})@([1-9][0-9]{0,8})@([1-9][0-9]{0,8})@([^@]{1,120})@([^@]{24})$/u.exec(raw ?? '');
+  const original = /^([0-9]{14})@([1-9][0-9]{0,8})@([1-9][0-9]{0,8})@([^@]{24})$/u.exec(raw ?? '');
+  if ((!project && !original) || (project && !RELATION.test(project[4]))) return null;
+  const [, ttn, advance, cod] = project ?? original;
+  const expiry = project ? project[5] : original[4];
   const expiresAt = dateMs(expiry);
   if (expiresAt === null || expiresAt <= now || expiresAt - now > RECOVERY_MAX_MS || kyivDay(expiresAt) !== kyivDay(now)) return null;
-  return { raw, ttn, prepaymentKopecks: Number(advance), codKopecks: Number(cod), day: kyivDay(now) };
+  return { raw, ttn, prepaymentKopecks: Number(advance), codKopecks: Number(cod), day: kyivDay(now),
+    ...(project ? { projectRelation: project[4] } : {}) };
 }
 
 function businessDayStart(now) {
@@ -230,7 +236,8 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent,
   env = process.env, now = Date.now, store,
   sendAdvance = createCheckboxAdvanceReceipt, readAdvance = readCheckboxAdvanceReceipt,
   sendProject = createCheckboxLinkedDeliveryProject, probeAdvance = probeCheckboxAdvanceReceipt,
-  checkDuplicates = probeCheckboxRecovery, verifyRegister = verifyLinkedCheckoutRegister,
+  checkDuplicates = probeCheckboxRecovery, checkProjectDuplicates = probeCheckboxProjectRecovery,
+  verifyRegister = verifyLinkedCheckoutRegister,
   onDiagnostic = logLinkedShiftDiagnostic
 } = {}) {
   if (prepared?.kind !== 'prepared' || typeof readOrder !== 'function') return safe('not_selected');
@@ -239,8 +246,12 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent,
   if (!selected || intent.start !== selected.start || intent.registerRef !== selected.registerRef) return safe('not_configured');
   const recoveryActive = () => {
     if (!recovery) return true;
+    if (recovery.automatic === true) return (env.CONTEXT === undefined || env.CONTEXT === 'production') &&
+      kyivDay(now()) === recovery.day && now() >= recovery.due && now() < recovery.due + PROJECT_RETRY_MAX_MS &&
+      !closeWindow(now());
     const current = selectedLinkedRecovery(env, now());
-    return current?.ttn === intent.ttn && current.raw === recovery.raw && !closeWindow(now());
+    return current?.ttn === intent.ttn && current.raw === recovery.raw &&
+      current.projectRelation === recovery.projectRelation && !closeWindow(now());
   };
   const matchesGate = () => {
     const active = rollout(env, now());
@@ -256,8 +267,8 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent,
     const plan = checkoutPlan(order, intent.senderPhone, selected.taxCode);
     if (recovery) {
       if (!plan || plan.prepaymentKopecks !== recovery.prepaymentKopecks || plan.codKopecks !== recovery.codKopecks ||
-          ![order.createdAt, order.prepaymentReceivedAt, intent.preparedAt].every(value =>
-            dateMs(value) !== null && dateMs(value) <= now() && kyivDay(dateMs(value)) === recovery.day)) return null;
+          (!recovery.automatic && ![order.createdAt, order.prepaymentReceivedAt, intent.preparedAt].every(value =>
+            dateMs(value) !== null && dateMs(value) <= now() && kyivDay(dateMs(value)) === recovery.day))) return null;
     }
     return plan && hash(plan) === intent.payloadHash ? plan : null;
   };
@@ -272,40 +283,64 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent,
   const beforeCreate = async () => {
     try { return Boolean(await loadPlan()) && matchesGate(); } catch { return false; }
   };
-  const base = { plan, config: selected.config, beforeCreate, timeoutMs: 5500, onDiagnostic };
+  const base = { plan, config: selected.config, beforeCreate, timeoutMs: 5500, onDiagnostic, now };
 
-  let advance, advanceAlreadyRecorded = false;
+  let advance, advanceAlreadyRecorded = false, projectAlreadyReserved = false;
   if (recovery) {
     let previous;
     try { previous = await journal.read(intent.ttn); } catch { return safe('claim_unverified'); }
     const record = previous?.record;
     if (previous?.kind !== 'record' || !previous.etag || record?.orderId !== owner.orderId || record.attemptId !== owner.attemptId ||
         record.advanceId !== plan.receiptId) return safe('claim_unverified');
-    if (record.state === 'created') return safe('created');
-    if (!['advance_reserved', 'advance_processing', 'advance_done'].includes(record.state)) return safe('project_unknown');
-    try { advance = await probeAdvance(base); } catch { return safe('recovery_receipt_unverified'); }
-    if (advance?.kind === 'advance_pending') return safe('advance_pending');
-    if (!['advance_absent', 'advance_confirmed'].includes(advance?.kind) || advance.receiptId !== plan.receiptId) return safe('recovery_receipt_unverified');
-    if (advance.kind === 'advance_absent' && (record.state !== 'advance_reserved' || record.advanceRecoveryReservedAt)) return safe('advance_unknown');
-    if (record.state === 'advance_done' && record.relationId !== advance.relationId) return safe('recovery_receipt_unverified');
-    let checked;
-    try { checked = await checkDuplicates({ ...base, since: businessDayStart(now()), now,
-      excludeReceiptId: advance.kind === 'advance_confirmed' ? advance.receiptId : undefined }); }
-    catch { return safe('recovery_history_unverified'); }
-    if (['possible_existing_project', 'possible_existing_receipt'].includes(checked?.kind)) return safe(checked.kind);
-    if (checked?.kind !== 'recovery_clear') return safe('recovery_history_unverified');
-    if (advance.kind === 'advance_absent') {
-      const readiness = await verifyRegister({ config: selected.config, timeoutMs: base.timeoutMs, onDiagnostic,
-        acceptShiftOpenedAt: openedAt => fiscalDayMatches(openedAt, now()) });
-      if (readiness?.kind !== 'register_ready') return safe(readiness?.kind ?? 'shift_unverified');
+    if (record.state === 'created') return safe(!recovery.projectRelation || record.relationId === recovery.projectRelation
+      ? 'created' : 'order_unverified');
+    if (recovery.projectRelation) {
+      const started = dateMs(record.projectStartedAt);
+      if (record.state !== 'project_reserved' || record.projectRecoveryReservedAt || record.receiptId !== plan.receiptId ||
+          record.relationId !== recovery.projectRelation || started === null || kyivDay(started) !== recovery.day ||
+          (recovery.automatic && dateMs(record.projectRetryAfter) !== recovery.due) ||
+          now() - started < PROJECT_RECOVERY_MIN_AGE_MS) return safe('project_recovery_unverified');
+      try { advance = await probeAdvance(base); } catch { return safe('recovery_receipt_unverified'); }
+      if (advance?.kind !== 'advance_confirmed' || advance.receiptId !== record.receiptId ||
+          advance.relationId !== record.relationId) return safe('recovery_receipt_unverified');
+      let checked;
+      try { checked = await checkProjectDuplicates({ ...base, since: businessDayStart(now()), now,
+        excludeReceiptId: advance.receiptId, advanceProof: advance }); }
+      catch { return safe('recovery_history_unverified'); }
+      if (checked?.kind === 'possible_existing_project') return safe(checked.kind);
+      if (checked?.kind !== 'recovery_clear') return safe('recovery_history_unverified');
       if (!await beforeCreate()) return safe('order_unverified');
-      try { step = await journal.reserveAdvanceRecovery({ ...owner, etag: previous.etag, reservedAt: iso() }); }
+      try { step = await journal.reserveProjectRecovery({ ...owner, etag: previous.etag,
+        reservedAt: iso(), relationId: advance.relationId }); }
       catch { return safe('claim_unverified'); }
-      if (step?.kind !== 'recovery_reserved' || !step.etag) return safe('claim_unverified');
-      advance = null;
+      if (step?.kind !== 'project_recovery_reserved' || !step.etag) return safe('claim_unverified');
+      advanceAlreadyRecorded = projectAlreadyReserved = true;
     } else {
-      step = previous;
-      advanceAlreadyRecorded = record.state === 'advance_done';
+      if (!['advance_reserved', 'advance_processing', 'advance_done'].includes(record.state)) return safe('project_unknown');
+      try { advance = await probeAdvance(base); } catch { return safe('recovery_receipt_unverified'); }
+      if (advance?.kind === 'advance_pending') return safe('advance_pending');
+      if (!['advance_absent', 'advance_confirmed'].includes(advance?.kind) || advance.receiptId !== plan.receiptId) return safe('recovery_receipt_unverified');
+      if (advance.kind === 'advance_absent' && (record.state !== 'advance_reserved' || record.advanceRecoveryReservedAt)) return safe('advance_unknown');
+      if (record.state === 'advance_done' && record.relationId !== advance.relationId) return safe('recovery_receipt_unverified');
+      let checked;
+      try { checked = await checkDuplicates({ ...base, since: businessDayStart(now()), now,
+        excludeReceiptId: advance.kind === 'advance_confirmed' ? advance.receiptId : undefined }); }
+      catch { return safe('recovery_history_unverified'); }
+      if (['possible_existing_project', 'possible_existing_receipt'].includes(checked?.kind)) return safe(checked.kind);
+      if (checked?.kind !== 'recovery_clear') return safe('recovery_history_unverified');
+      if (advance.kind === 'advance_absent') {
+        const readiness = await verifyRegister({ config: selected.config, timeoutMs: base.timeoutMs, onDiagnostic,
+          acceptShiftOpenedAt: openedAt => fiscalDayMatches(openedAt, now()) });
+        if (readiness?.kind !== 'register_ready') return safe(readiness?.kind ?? 'shift_unverified');
+        if (!await beforeCreate()) return safe('order_unverified');
+        try { step = await journal.reserveAdvanceRecovery({ ...owner, etag: previous.etag, reservedAt: iso() }); }
+        catch { return safe('claim_unverified'); }
+        if (step?.kind !== 'recovery_reserved' || !step.etag) return safe('claim_unverified');
+        advance = null;
+      } else {
+        step = previous;
+        advanceAlreadyRecorded = record.state === 'advance_done';
+      }
     }
   } else {
     try { step = await journal.claimAdvance({ ...owner, startedAt: iso() }); }
@@ -344,12 +379,26 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent,
 
   try { if (!await loadPlan()) return safe('advance_confirmed_project_not_sent'); }
   catch { return safe('advance_confirmed_project_not_sent'); }
-  try { step = await journal.claimProject({ ...owner, etag: step.etag, startedAt: iso() }); }
-  catch { return safe('advance_confirmed_project_not_sent'); }
-  if (step?.kind !== 'project_claimed' || !step.etag) return safe('advance_confirmed_project_not_sent');
+  if (!projectAlreadyReserved) {
+    try { step = await journal.claimProject({ ...owner, etag: step.etag, startedAt: iso() }); }
+    catch { return safe('advance_confirmed_project_not_sent'); }
+    if (step?.kind !== 'project_claimed' || !step.etag) return safe('advance_confirmed_project_not_sent');
+  }
   let project;
   try { project = await sendProject({ ...base, advanceProof: advance }); }
   catch { return safe('project_unknown'); }
+  if (!recovery && project?.kind === 'project_rate_limited' && project.receiptId === advance.receiptId &&
+      Number.isFinite(project.retryAfterMs) && project.retryAfterMs >= 0 && project.retryAfterMs <= PROJECT_RETRY_MAX_MS) {
+    const time = now();
+    const due = time + Math.max(PROJECT_RETRY_COOLDOWN_MS, project.retryAfterMs);
+    if (kyivDay(time) === kyivDay(due) && !closeWindow(due)) {
+      try {
+        const queued = await journal.queueProjectRetry({ ...owner, etag: step.etag, day: kyivDay(time),
+          retryAfter: new Date(due).toISOString() });
+        if (queued?.kind === 'project_retry_queued') return safe('project_retry_queued');
+      } catch { /* Leave the reserved case for review; do not resend. */ }
+    }
+  }
   if (['not_configured', 'invalid_project', 'invalid_plan', 'register_unverified', 'auth_failed', 'chain_unverified', 'shift_unverified', 'not_sent'].includes(project?.kind)) {
     return { kind: 'advance_confirmed_project_not_sent', reason: project.kind };
   }
@@ -375,6 +424,41 @@ export async function recoverLinkedCheckout({ readOrder, lambdaEvent }, options 
     recovery: { ...recovery, originalAttemptId: previous.record.attemptId } }, { ...options, store });
 }
 
+// Consider one due project per scheduled run. The index cannot authorize a
+// write. A saved throttle, current active order, existing fiscal advance,
+// project absence and a fresh conditional reservation are all required.
+export async function retryRateLimitedLinkedProject({ readOrder, lambdaEvent }, options = {}) {
+  const { env = process.env, now = Date.now } = options;
+  const time = now();
+  if ((env.CONTEXT !== undefined && env.CONTEXT !== 'production') || !rollout(env, time) ||
+      closeWindow(time) || typeof readOrder !== 'function') return safe('not_selected');
+  const store = options.store ?? createCheckboxDeliveryLinkedAttemptStore({ lambdaEvent });
+  const day = kyivDay(time);
+  const candidates = await store.listProjectRetries(day);
+  // Rotate through the small daily index so an unverified case doesn't keep
+  // later candidates from getting the next scheduled slot.
+  const start = Math.floor(time / 300_000) % (candidates.length || 1);
+  const offset = performance.now() + 4500;
+  for (let i = 0; i < candidates.length && i < 16 && performance.now() < offset; i++) {
+    const ttn = candidates[(start + i) % candidates.length];
+    if (!TTN.test(ttn)) continue;
+    const current = await store.read(ttn);
+    const record = current?.record;
+    const due = dateMs(record?.projectRetryAfter);
+    if (current?.kind !== 'record' || record?.state !== 'project_reserved' || record.projectRecoveryReservedAt ||
+        due === null || due > time || time >= due + PROJECT_RETRY_MAX_MS || !ORDER_ID.test(record.orderId) ||
+        !RELATION.test(record.relationId)) continue;
+    const order = await readOrder(record.orderId);
+    if (!holdsLinkedCheckboxReceipt(order) || order.ttn !== ttn) continue;
+    const sum = amounts(order);
+    if (!sum) continue;
+    return registerLinkedCheckout({ prepared: { kind: 'prepared', intent: order.checkboxDeliveryIntent },
+      readOrder, lambdaEvent, recovery: { ...sum, automatic: true, day, due,
+        projectRelation: record.relationId, originalAttemptId: record.attemptId } }, { ...options, store });
+  }
+  return safe('not_selected');
+}
+
 const MESSAGES = {
   not_eligible: 'Дані картки не підійшли для пов’язаних чеків. Чек авансу й проєкт не створювали.',
   not_configured: 'Касу або запуск не налаштовано. Чек авансу й проєкт не створювали.',
@@ -397,6 +481,7 @@ const MESSAGES = {
   advance_unknown: 'Статус чека авансу невідомий. Проєкт на залишок не запитували. Не повторюйте чек до перевірки в Checkbox.',
   advance_pending: 'Checkbox ще не підтвердив фіскалізацію авансу. Проєкту на залишок поки немає. Не пробивайте аванс повторно.',
   advance_confirmed_project_not_sent: 'Аванс фіскалізовано, але проєкт на залишок не надіслано. Не пробивайте аванс повторно.',
+  project_retry_queued: 'Аванс фіскалізовано. Доставка тимчасово обмежила запити; бот спробує прив’язати залишок після паузи. Не дублюйте аванс.',
   project_unknown: 'Аванс фіскалізовано, статус проєкту на залишок невідомий. Не дублюйте; звірте цю ТТН у Checkbox → Доставка.',
   created: 'Аванс фіскалізовано. Проєкт на залишок прив’язано до ТТН. Фінальний чек — після вручення; зараз його ще не підтверджено.'
 };

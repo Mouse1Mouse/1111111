@@ -19,6 +19,9 @@
 [functions."checkbox-delivery-recover"]
   schedule = "0 3 29 2 *"
 
+[functions."checkbox-delivery-project-retry"]
+  schedule = "*/5 * * * *"
+
 [[forms]]
   name = "offline-order"
 

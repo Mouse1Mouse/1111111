@@ -7,6 +7,8 @@ const STORE = 'miva-instagram-orders';
 // Share the same globally unique TTN reservation with the full-COD flow.
 // The v2 schema cannot be read as that flow's unknown/created v1 record.
 const PREFIX = 'actions/checkbox-delivery';
+const RETRY_PREFIX = 'actions/checkbox-delivery-retry';
+const DAY = /^\d{4}-\d{2}-\d{2}$/u;
 const NETLIFY_API = 'https://api.netlify.com';
 const TTN = /^[0-9]{14}$/u;
 const ORDER = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$/u;
@@ -53,7 +55,7 @@ function validateRecord(value, ttn) {
   if (!plain(value)) throw invalid();
   const { version, state, ttn: recordTtn, orderId, attemptId, startedAt, advanceId,
     advanceRecoveryReservedAt, receiptId, advanceObservedAt, relationId, advanceConfirmedAt,
-    projectStartedAt, projectId, createdAt } = value;
+    projectStartedAt, projectRetryAfter, projectRecoveryReservedAt, projectId, createdAt } = value;
   const started = isoTimestamp(startedAt);
   if (version !== 2 || recordTtn !== ttn || !matches(recordTtn, TTN) || !matches(orderId, ORDER) ||
       !matches(attemptId, ATTEMPT) || started === null || advanceId !== checkboxDeliveryAdvanceId(ttn)) throw invalid();
@@ -74,10 +76,15 @@ function validateRecord(value, ttn) {
   if (state === 'advance_done') return exactKeys(value, linked);
   const projectStarted = isoTimestamp(projectStartedAt);
   if (projectStarted === null || projectStarted < confirmed) throw invalid();
-  const reservedProject = { ...linked, projectStartedAt };
+  const retryAfter = projectRetryAfter === undefined ? null : isoTimestamp(projectRetryAfter);
+  if (projectRetryAfter !== undefined && (retryAfter === null || retryAfter < projectStarted + 60_000)) throw invalid();
+  const projectRecovery = projectRecoveryReservedAt === undefined ? null : isoTimestamp(projectRecoveryReservedAt);
+  if (projectRecoveryReservedAt !== undefined && (projectRecovery === null || projectRecovery <= projectStarted)) throw invalid();
+  const reservedProject = { ...linked, projectStartedAt, ...(retryAfter === null ? {} : { projectRetryAfter }),
+    ...(projectRecovery === null ? {} : { projectRecoveryReservedAt }) };
   if (state === 'project_reserved') return exactKeys(value, reservedProject);
   const created = isoTimestamp(createdAt);
-  if (state === 'created' && matches(projectId, UUID) && created !== null && created >= projectStarted) {
+  if (state === 'created' && matches(projectId, UUID) && created !== null && created >= (projectRecovery ?? projectStarted)) {
     return exactKeys(value, { ...reservedProject, projectId, createdAt });
   }
   throw invalid();
@@ -234,6 +241,14 @@ function makeIo({ ttn, fetchImpl, storeFactory, lambdaEvent, timeoutMs }) {
  */
 export function createCheckboxDeliveryLinkedAttemptStore({ lambdaEvent, fetchImpl = globalThis.fetch,
   storeFactory = getStore, timeoutMs = 4000 } = {}) {
+  const queueKey = (day, ttn) => {
+    if (!matches(day, DAY) || !matches(ttn, TTN)) throw invalid();
+    return `${RETRY_PREFIX}/${day}/${ttn}.json`;
+  };
+  // The index is only a way to find candidates. All authority to retry comes
+  // from reading and conditionally updating the separate strong TTN journal.
+  const queueStore = () => storeFactory({ name: STORE, consistency: 'strong',
+    ...runtimeIdentity(lambdaEvent), apiURL: NETLIFY_API });
   function io(ttn) {
     if (!matches(ttn, TTN) || typeof fetchImpl !== 'function' || typeof storeFactory !== 'function' ||
         !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10000) throw invalid();
@@ -297,6 +312,35 @@ export function createCheckboxDeliveryLinkedAttemptStore({ lambdaEvent, fetchImp
     async claimProject(input) {
       return transition(input, ['advance_done'], 'project_claimed',
         (previous, { startedAt }) => ({ ...previous, state: 'project_reserved', projectStartedAt: startedAt }));
+    },
+    async queueProjectRetry(input) {
+      try {
+        const indexKey = queueKey(input.day, input.ttn);
+        const queued = await transition(input, ['project_reserved'], 'project_retry_queued', (previous, { retryAfter }) => {
+          if (previous.projectRetryAfter !== undefined || previous.projectRecoveryReservedAt !== undefined) throw invalid();
+          return { ...previous, projectRetryAfter: retryAfter };
+        });
+        if (queued.kind !== 'project_retry_queued') return queued;
+        const indexed = await queueStore().set(indexKey, '{}', { onlyIfNew: true });
+        return typeof indexed?.modified === 'boolean' ? queued : outcome('unverified');
+      } catch {
+        return outcome('unverified');
+      }
+    },
+    async listProjectRetries(day) {
+      if (!matches(day, DAY)) throw invalid();
+      const prefix = `${RETRY_PREFIX}/${day}/`;
+      const { blobs } = await queueStore().list({ prefix });
+      return [...new Set(blobs.filter(item => item.key.startsWith(prefix))
+        .map(item => /^(\d{14})\.json$/u.exec(item.key.slice(prefix.length))?.[1])
+        .filter(ttn => matches(ttn, TTN)))].sort();
+    },
+    async reserveProjectRecovery(input) {
+      return transition(input, ['project_reserved'], 'project_recovery_reserved', (previous, { reservedAt, relationId }) => {
+        if (previous.projectRecoveryReservedAt !== undefined || previous.relationId !== relationId ||
+            isoTimestamp(reservedAt) === null) throw invalid();
+        return { ...previous, projectRecoveryReservedAt: reservedAt };
+      });
     },
     async confirmProject(input) {
       return transition(input, ['project_reserved'], 'created',

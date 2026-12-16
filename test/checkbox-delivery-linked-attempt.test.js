@@ -169,6 +169,26 @@ test('strong CAS advances processing to confirmed link to a single linked-projec
   assert.equal(new Set(writes(db).filter(c => c.ifMatch).map(c => c.ifMatch)).size, 4);
 });
 
+test('project-only recovery has one durable winner and cannot use a different receipt relation', async () => {
+  const db = fixture();
+  const reserved = await db.store.claimAdvance(attempt);
+  const done = await db.store.confirmAdvance(replyAdvance(reserved));
+  const project = await db.store.claimProject(args(done, { startedAt: PROJECT_STARTED }));
+  const claim = args(project, { relationId: RELATION, reservedAt: CREATED });
+  assert.deepEqual(await db.store.reserveProjectRecovery({ ...claim, relationId: 'other' }), { kind: 'unverified' });
+  const racing = await Promise.all([db.store.reserveProjectRecovery(claim), db.store.reserveProjectRecovery(claim)]);
+  assert.deepEqual(racing.map(r => r.kind).sort(), ['project_recovery_reserved', 'unverified']);
+  const next = racing.find(r => r.kind === 'project_recovery_reserved');
+  assert.equal(next.record.projectRecoveryReservedAt, CREATED);
+  assert.equal(next.record.receiptId, done.record.receiptId);
+  assert.deepEqual(await db.store.reserveProjectRecovery(args(next,
+    { relationId: RELATION, reservedAt: '2026-01-02T03:04:10.000Z' })), { kind: 'unverified' });
+  assert.deepEqual(await db.store.confirmProject(args(next, { projectId: PROJECT, createdAt: PROJECT_STARTED })), { kind: 'unverified' });
+  const completed = await db.store.confirmProject(args(next, { projectId: PROJECT, createdAt: CREATED }));
+  assert.equal(completed.kind, 'created');
+  assert.equal(completed.record.projectRecoveryReservedAt, CREATED);
+});
+
 test('one recovery claimant can win the original reservation revision, and later transitions preserve its timestamp', async () => {
   const db = fixture();
   const reserved = await db.store.claimAdvance(attempt);

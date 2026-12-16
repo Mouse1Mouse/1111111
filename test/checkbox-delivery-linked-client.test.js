@@ -6,6 +6,7 @@ import {
   readCheckboxAdvanceReceipt as read,
   probeCheckboxAdvanceReceipt as probe,
   probeCheckboxRecovery as probeRecovery,
+  probeCheckboxProjectRecovery as probeProjectRecovery,
   createCheckboxLinkedDeliveryProject as link,
   verifyLinkedCheckoutRegister as checkRegister
 } from '../netlify/lib/checkbox-delivery-linked-client.js';
@@ -86,6 +87,23 @@ function provider(overrides = {}) {
 }
 const callPaths = fake => fake.calls.map(({ path }) => path);
 const execute = (fn, fake, overrides) => fn({ plan, config, fetchImpl: fake.fetch, ...overrides });
+
+test('project-only duplicate probe verifies the exact advance and rejects the same relation even on another TTN', async () => {
+  const since = '2026-12-14T22:00:00.000Z';
+  const now = Date.parse('2026-12-15T12:25:00.000Z');
+  const opts = { since, now, excludeReceiptId: receiptId, advanceProof: ready };
+  const clean = provider({ [paths.projectList]: () => Response.json([]) });
+  assert.deepEqual(await execute(probeProjectRecovery, clean, opts), { kind: 'recovery_clear' });
+  assert.deepEqual(callPaths(clean), [paths.register, paths.login, paths.receipt, paths.projectList]);
+  assert.ok(clean.calls.slice(2).every(call => call.method === 'GET'));
+  const elsewhere = { ...project, ettnNumber: '20450000000012', receiptRelationId: null,
+    receiptBody: { relationId }, dateCreated: since };
+  const conflict = provider({ [paths.projectList]: () => Response.json([elsewhere]) });
+  assert.deepEqual(await execute(probeProjectRecovery, conflict, opts), { kind: 'possible_existing_project' });
+  const noReceipt = provider({ [paths.receipt]: () => Response.json({ ...fiscalReceipt, pre_payment_relation_id: 'changed-id' }) });
+  assert.deepEqual(await execute(probeProjectRecovery, noReceipt, opts), { kind: 'recovery_unverified' });
+  assert.equal(callPaths(noReceipt).includes(paths.projectList), false);
+});
 
 const openingRegister = { ...register, has_shift: false, fiscal_number: registerFiscalNumber, offline_mode: false, stay_offline: false };
 const openingDetails = { ...openingRegister, active: true };
@@ -493,6 +511,29 @@ test('diagnoses linked project failures without exposing provider fields or chan
     advanceProof: ready, onDiagnostic: () => { throw new Error(privateData.message); }
   }), { kind: 'outcome_unknown', receiptId });
   assert.equal(callPaths(fake).filter(path => path === paths.project).length, 1);
+});
+
+test('only an explicit project rate limit is classified as retryable; never resends in the client', async () => {
+  for (const [status, message, header, expected] of [
+    [429, 'not logged', '240', 240_000],
+    [429, 'not logged', null, 0],
+    [400, 'Nova Poshta: Too many requests', null, 0],
+    [400, 'Перевищено ліміт запитів до API Нової Пошти', null, 0],
+    [400, 'Nova Poshta: invalid waybill', null, null],
+    [400, 'rate limit exceeded', null, null],
+    [503, 'Nova Poshta: Too many requests', null, null]
+  ]) {
+    const diagnostics = [];
+    const fake = provider({ [paths.project]: () => Response.json({ message }, {
+      status, headers: header ? { 'Retry-After': header } : {}
+    }) });
+    assert.deepEqual(await execute(link, fake, { advanceProof: ready, onDiagnostic: x => diagnostics.push(x) }),
+      expected === null ? { kind: 'outcome_unknown', receiptId } :
+        { kind: 'project_rate_limited', receiptId, retryAfterMs: expected });
+    assert.deepEqual(diagnostics, [{ stage: 'project_post',
+      reason: expected === null ? 'project_create_http' : 'project_rate_limited', httpStatus: status }]);
+    assert.deepEqual(callPaths(fake), [paths.register, paths.login, paths.receipt, paths.chain, paths.project]);
+  }
 });
 
 test('a different, returned, pending, expired, fully paid or amount-mismatched relation is never linked', async () => {

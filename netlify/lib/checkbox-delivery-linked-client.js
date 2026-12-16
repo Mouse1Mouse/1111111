@@ -37,6 +37,23 @@ const timestamp = value => typeof value === 'string' && value.length <= 40 && Nu
 const safe = (kind, fields) => Object.freeze({ kind, ...fields });
 const only = (object, keys) => record(object) && Object.keys(object).every(key => keys.includes(key));
 
+// Checkbox can wrap the carrier's throttle as a 400. Do not retry an
+// ordinary 400, an unparseable response, or a request with an unknown outcome.
+function markedCarrierThrottle(data) {
+  const messages = [data?.message, data?.detail, ...(Array.isArray(data?.errors) ? data.errors.slice(0, 5) : [])];
+  return messages.some(value => typeof value === 'string' && value.length <= 512 &&
+    /(?:\bnov[ao][ -]?(?:post|poshta)\b|нов(?:а|ої|ою) пошт(?:а|и|ою))/iu.test(value) &&
+    /(?:\btoo many requests\b|\brate limit(?: exceeded| reached)\b|перевищено ліміт (?:запитів|кількості запитів)|забагато запитів)/iu.test(value));
+}
+
+function retryAfterMs(value, now) {
+  if (!value) return 0;
+  if (/^\d{1,9}$/u.test(value)) return Number(value) * 1000;
+  if (!/^[A-Z][a-z]{2}, /u.test(value)) return Infinity;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - now()) : Infinity;
+}
+
 function copyDelivery(delivery) {
   if (!only(delivery, ['emails', 'phone']) || Object.keys(delivery).length !== 1) return null;
   if (Array.isArray(delivery.emails) && delivery.emails.length === 1 && validEmail(delivery.emails[0])) {
@@ -254,7 +271,7 @@ function currentFiscalDayStart(since, now) {
   return new Date(start).toISOString();
 }
 
-function checkRecoveryProjects(values, plan) {
+function checkRecoveryProjects(values, plan, relationId) {
   if (!Array.isArray(values) || values.length >= RECOVERY_PAGE_SIZE) return 'project_list_unverified';
   const ids = new Set();
   for (const value of values) {
@@ -266,7 +283,10 @@ function checkRecoveryProjects(values, plan) {
     }
     ids.add(id);
     // Even a project for this TTN on another register is a conflict.
-    if (value.ettnNumber === plan.ttn) return 'possible_existing_project';
+    if (value.ettnNumber === plan.ttn || (relationId &&
+      (value.receiptRelationId === relationId || value.receiptBody?.relationId === relationId))) {
+      return 'possible_existing_project';
+    }
   }
   return null;
 }
@@ -341,11 +361,13 @@ async function run({
     }
   }
   let recoverySince, excludedReceipt;
-  if (step === 'recovery_probe') {
+  const projectRecovery = step === 'project_recovery_probe';
+  if (step === 'recovery_probe' || projectRecovery) {
     recoverySince = currentFiscalDayStart(since, now);
     excludedReceipt = excludeReceiptId === undefined ? null : uuid(excludeReceiptId);
     if (!recoverySince || (excludeReceiptId !== undefined && excludedReceipt !== plan.receiptId)) return safe('recovery_unverified');
   }
+  if (projectRecovery && excludedReceipt !== plan.receiptId) return safe('recovery_unverified');
   if (step === 'project' && (advanceProof?.kind !== 'advance_confirmed' || uuid(advanceProof.receiptId) !== plan.receiptId ||
       !matches(advanceProof.relationId, OPAQUE) || !matches(advanceProof.fiscalCode, OPAQUE))) {
     diagnostic('project_setup', 'advance_input_unverified');
@@ -362,7 +384,7 @@ async function run({
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => { controller.abort(); reject(new Error('Checkbox deadline')); }, timeoutMs);
   });
-  const request = (path, method, expected, { body, token, write = false, open, readAbsence = false } = {}) => {
+  const request = (path, method, expected, { body, token, write = false, open, readAbsence = false, projectErrors = false } = {}) => {
     const pending = Promise.resolve().then(async () => {
       if (controller.signal.aborted) return null;
       if (write) {
@@ -380,12 +402,16 @@ async function run({
         signal: controller.signal, redirect: 'error',
         ...(body === undefined ? {} : { body: JSON.stringify(body) })
       });
-      const readBody = response?.status === expected || (readAbsence && response?.status === 404);
+      const readBody = response?.status === expected || (readAbsence && response?.status === 404) ||
+        (projectErrors && response?.status === 400);
       if (controller.signal.aborted || response?.redirected || !readBody) {
         try { void response?.body?.cancel().catch(() => {}); } catch {}
-        return { status: controller.signal.aborted || response?.redirected ? 0 : response?.status };
+        const status = controller.signal.aborted || response?.redirected ? 0 : response?.status;
+        return { status, ...(projectErrors && status === 429
+          ? { retryAfter: response.headers?.get('retry-after') } : {}) };
       }
-      return { status: response.status, data: await readJson(response) };
+      return { status: response.status, data: await readJson(response),
+        ...(projectErrors && response.status === 400 ? { retryAfter: response.headers?.get('retry-after') } : {}) };
     });
     return Promise.race([pending, deadline]);
   };
@@ -507,15 +533,18 @@ async function run({
     }
 
     phase = 'outcome_unknown';
-    if (step === 'recovery_probe') {
+    if (step === 'recovery_probe' || projectRecovery) {
       phase = 'recovery_unverified';
       if (currentFiscalDayStart(since, now) !== recoverySince) return safe(phase);
+      let existingRelation;
       if (excludedReceipt) {
         const existing = (await request(`/api/v1/receipts/${excludedReceipt}`, 'GET', 200, { token }))?.data;
-        if (receiptProof(existing, plan, registerId).kind !== 'advance_confirmed') {
+        const verified = receiptProof(existing, plan, registerId);
+        if (verified.kind !== 'advance_confirmed' || (projectRecovery && verified.relationId !== advanceProof?.relationId)) {
           diagnostic('recovery_probe', 'excluded_receipt_unverified');
           return safe(phase);
         }
+        if (projectRecovery) existingRelation = verified.relationId;
       }
       const params = { offset: '0', limit: String(RECOVERY_PAGE_SIZE) };
       const projectQuery = new URLSearchParams({ ...params, provider: 'novapost', date_from: recoverySince });
@@ -523,11 +552,11 @@ async function run({
         from_date: recoverySince, self_receipts: 'false' });
       const [projects, receipts] = await Promise.all([
         request(`/api/v1/ettn?${projectQuery}`, 'GET', 200, { token }),
-        request(`/api/v1/receipts/search?${receiptQuery}`, 'GET', 200, { token })
+        projectRecovery ? null : request(`/api/v1/receipts/search?${receiptQuery}`, 'GET', 200, { token })
       ]);
       if (currentFiscalDayStart(since, now) !== recoverySince) return safe(phase);
-      const blocker = checkRecoveryProjects(projects?.data, plan) ??
-        checkRecoveryReceipts(receipts?.data, plan, registerId, excludedReceipt);
+      const blocker = checkRecoveryProjects(projects?.data, plan, existingRelation) ??
+        (projectRecovery ? null : checkRecoveryReceipts(receipts?.data, plan, registerId, excludedReceipt));
       if (blocker) {
         diagnostic('recovery_probe', blocker);
         return safe(blocker.startsWith('possible_existing_') ? blocker : phase);
@@ -613,12 +642,17 @@ async function run({
       }
     };
     projectStage = 'project_post';
-    const response = await request('/api/v1/ettn/prepayment', 'POST', 200, { body: payload, token, write: true });
+    const response = await request('/api/v1/ettn/prepayment', 'POST', 200,
+      { body: payload, token, write: true, projectErrors: true });
     if (phase !== 'outcome_unknown') {
       diagnostic(projectStage, 'write_not_authorized');
       return safe(phase, identity);
     }
     if (response?.status !== 200) {
+      if (response?.status === 429 || (response?.status === 400 && markedCarrierThrottle(response.data))) {
+        diagnostic(projectStage, 'project_rate_limited', response.status);
+        return safe('project_rate_limited', { ...identity, retryAfterMs: retryAfterMs(response.retryAfter, now) });
+      }
       diagnostic(projectStage, 'project_create_http', response?.status);
       return safe(phase, identity);
     }
@@ -662,5 +696,7 @@ export const readCheckboxAdvanceReceipt = options => run(options, 'read');
 export const probeCheckboxAdvanceReceipt = options => run(options, 'probe');
 /** Additional duplicate screen limited to the exact register/current Kyiv day, with no writes. */
 export const probeCheckboxRecovery = options => run(options, 'recovery_probe');
+/** Read-only duplicate screen for a confirmed advance: only the project can be retried. */
+export const probeCheckboxProjectRecovery = options => run(options, 'project_recovery_probe');
 /** Caller must separately claim the linked project for this exact TTN. */
 export const createCheckboxLinkedDeliveryProject = options => run(options, 'project');
