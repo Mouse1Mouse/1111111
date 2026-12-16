@@ -1076,7 +1076,7 @@ test('directory deadline includes time spent in the shared queue', async () => {
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('confirmed partial city uses canonical city name for both warehouse lookups', async () => {
+test('confirmed partial city preserves the exact settlement for both warehouse lookups', async () => {
   const originalFetch = globalThis.fetch;
   const requests = [];
   globalThis.fetch = async (_url, options) => {
@@ -1088,9 +1088,8 @@ test('confirmed partial city uses canonical city name for both warehouse lookups
         MainDescription: 'Нетішин', Present: 'м. Нетішин, Хмельницька обл.'
       }] }] }) };
     }
-    const correct = request.methodProperties.CityName === 'Нетішин' &&
-      request.methodProperties.CityRef === 'netishyn-city-ref' &&
-      request.methodProperties.SettlementRef === 'netishyn-settlement-ref';
+    const correct = request.methodProperties.SettlementRef === 'netishyn-settlement-ref' &&
+      !Object.hasOwn(request.methodProperties, 'CityRef') && !Object.hasOwn(request.methodProperties, 'CityName');
     return { ok: true, status: 200, json: async () => ({
       success: true, data: correct ? [{ Ref: 'branch-ref', Number: '1', Description: 'Відділення №1' }] : []
     }) };
@@ -1102,7 +1101,7 @@ test('confirmed partial city uses canonical city name for both warehouse lookups
     assert.equal(list.length, 1);
     assert.equal(branch.Ref, 'branch-ref');
     assert.deepEqual(requests.filter((item) => item.calledMethod === 'getWarehouses')
-      .map((item) => item.methodProperties.CityName), ['Нетішин', 'Нетішин']);
+      .map((item) => item.methodProperties.SettlementRef), ['netishyn-settlement-ref', 'netishyn-settlement-ref']);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1268,7 +1267,7 @@ test('resolves a bot warehouse through the current settlement directory', async 
     assert.equal(requests.length, 2);
     assert.equal(requests[0].calledMethod, 'searchSettlements');
     assert.equal(requests[1].calledMethod, 'getWarehouses');
-    assert.equal(requests[1].methodProperties.CityRef, '11111111-1111-1111-1111-111111111111');
+    assert.equal(Object.hasOwn(requests[1].methodProperties, 'CityRef'), false);
     assert.equal(requests[1].methodProperties.SettlementRef, '33333333-3333-3333-3333-333333333333');
     assert.equal(requests[1].methodProperties.WarehouseId, '25405');
     assert.equal(requests[1].methodProperties.FindByString, undefined);
@@ -1340,7 +1339,7 @@ test('falls back to the public settlement directory and uses the village Settlem
     assert.equal(requests[0].apiKey, 'business-key');
     assert.equal(requests[1].apiKey, '');
     assert.equal(requests[2].calledMethod, 'getSettlements');
-    assert.equal(requests[3].methodProperties.CityRef, 'mala-pavlivka-delivery-city-ref');
+    assert.equal(Object.hasOwn(requests[3].methodProperties, 'CityRef'), false);
     assert.equal(requests[3].methodProperties.SettlementRef, 'mala-pavlivka-settlement-ref');
   } finally {
     globalThis.fetch = originalFetch;

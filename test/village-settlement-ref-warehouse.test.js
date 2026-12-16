@@ -29,20 +29,31 @@ test('operator-selected getSettlements-only village looks up warehouses by Settl
   } finally { globalThis.fetch = original; }
 });
 
-test('the primary directory retains the existing CityRef, SettlementRef and CityName warehouse lookup', async () => {
+test('Vasylkiv No. 3 is found by a single locator even when the provider returns no rows for combined locators', async () => {
   const original = globalThis.fetch;
+  const vasylkiv = { Ref: 'np-vasylkiv-3', Number: '3',
+    Description: 'Відділення №3: мікрорайон Військове містечко, 11, буд. 5а', WarehouseStatus: 'Working' };
+  const searches = [];
   globalThis.fetch = async (input, init) => {
     assert.equal(new URL(String(input)).hostname, 'api.novaposhta.ua');
     const body = JSON.parse(init.body);
-    if (body.calledMethod === 'searchSettlements') return result([{ Addresses: [{ Ref: 'settlement-ref', DeliveryCity: 'delivery-city-ref', MainDescription: 'Липове', Present: 'с. Липове' }] }]);
+    if (body.calledMethod === 'searchSettlements') return result([{ Addresses: [
+      { Ref: 'vasylkiv-kyiv', DeliveryCity: 'delivery-city-ref', MainDescription: 'Васильків', Present: 'м. Васильків, Обухівський р-н, Київська обл.' },
+      { Ref: 'vasylkiv-cherkasy', DeliveryCity: 'other-delivery-city', MainDescription: 'Васильків', Present: 'с. Васильків, Черкаська обл.' }
+    ] }]);
     assert.equal(body.calledMethod, 'getWarehouses');
-    assert.equal(body.methodProperties.CityRef, 'delivery-city-ref');
-    assert.equal(body.methodProperties.SettlementRef, 'settlement-ref');
-    assert.equal(body.methodProperties.CityName, 'Липове');
-    return result([warehouse]);
+    searches.push(body.methodProperties);
+    const { SettlementRef, CityRef, CityName } = body.methodProperties;
+    return result(SettlementRef === 'vasylkiv-kyiv' && CityRef === undefined && CityName === undefined ? [vasylkiv] : []);
   };
   try {
-    assert.equal((await listNovaPoshtaWarehouses('Липове', options))[0].Ref, warehouse.Ref);
-    assert.equal((await resolveNovaPoshtaWarehouse('Липове', 'Відділення №1', options)).Ref, warehouse.Ref);
+    const chosen = { ...options, settlementRef: 'vasylkiv-kyiv' };
+    assert.deepEqual(await listNovaPoshtaWarehouses('Васильків', chosen), [vasylkiv]);
+    assert.deepEqual(await resolveNovaPoshtaWarehouse('Васильків', 'Відділення №3', chosen), vasylkiv);
+    assert.equal(searches.length, 2);
+    assert.equal(searches[1].WarehouseId, '3');
+    await assert.rejects(resolveNovaPoshtaWarehouse('Васильків', 'Відділення №3', { ...options, settlementRef: '' }),
+      /nova_poshta_city_ambiguous/);
+    assert.equal(searches.length, 2);
   } finally { globalThis.fetch = original; }
 });

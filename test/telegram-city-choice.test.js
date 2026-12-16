@@ -70,7 +70,8 @@ test('Telegram city choice carries the selected settlement into a TTN preview', 
       else if (method === 'getCounterpartyContactPersons') data = [{ Ref: 'contact-ref', Phones: '380671111111' }];
       else if (method === 'searchSettlements') data = [{ Addresses: [settlement] }];
       else if (method === 'getWarehouses') {
-        assert.equal(body.methodProperties.CityName, 'Нетішин');
+        assert.equal(Object.hasOwn(body.methodProperties, 'CityName'), false);
+        assert.equal(Object.hasOwn(body.methodProperties, 'CityRef'), false);
         assert.equal(body.methodProperties.SettlementRef, 'netishyn-settlement-ref');
         const number = String(body.methodProperties.WarehouseId || '1');
         data = [{ Ref: `warehouse-${number}`, Number: number, Description: `Відділення №${number}`,

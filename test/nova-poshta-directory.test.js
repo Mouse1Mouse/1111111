@@ -107,7 +107,8 @@ test('Nova Poshta directory loads warehouses for a selected city label', async (
     assert.equal(upstreamRequests.length, 2);
     assert.equal(upstreamRequests[0].calledMethod, 'searchSettlements');
     assert.equal(upstreamRequests[1].calledMethod, 'getWarehouses');
-    assert.equal(upstreamRequests[1].methodProperties.CityName, 'Київ');
+    assert.equal(Object.hasOwn(upstreamRequests[1].methodProperties, 'CityName'), false);
+    assert.equal(Object.hasOwn(upstreamRequests[1].methodProperties, 'SettlementRef'), false);
     assert.equal(
       upstreamRequests[1].methodProperties.CityRef,
       '11111111-1111-1111-1111-111111111111'
@@ -143,7 +144,7 @@ test('uses the explicitly selected city ref for duplicate names and rejects an u
       action: 'warehouses', cityName: 'с. Березівка, Рівненський р-н', cityRef: 'second-city'
     }) });
     assert.equal(result.statusCode, 200);
-    assert.equal(requests[1].methodProperties.CityRef, 'second-city');
+    assert.equal(Object.hasOwn(requests[1].methodProperties, 'CityRef'), false);
     assert.equal(requests[1].methodProperties.SettlementRef, 'second-settlement');
 
     const beforeInvalid = requests.length;
@@ -190,9 +191,9 @@ test('distinguishes settlement refs sharing one DeliveryCity and rejects ambiguo
     }) });
     assert.equal(chosen.statusCode, 200);
     const warehouseRequest = requests.find((item) => item.calledMethod === 'getWarehouses');
-    assert.equal(warehouseRequest.methodProperties.CityRef, 'shared-city');
+    assert.equal(Object.hasOwn(warehouseRequest.methodProperties, 'CityRef'), false);
     assert.equal(warehouseRequest.methodProperties.SettlementRef, 'tereshky-settlement');
-    assert.equal(warehouseRequest.methodProperties.CityName, 'Терешки');
+    assert.equal(Object.hasOwn(warehouseRequest.methodProperties, 'CityName'), false);
 
     const beforeLegacy = requests.length;
     const legacy = await handler({ httpMethod: 'POST', headers: {}, body: JSON.stringify({

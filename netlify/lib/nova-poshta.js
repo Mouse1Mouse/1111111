@@ -413,16 +413,15 @@ export async function resolveNovaPoshtaSettlement(cityValue, options = {}) {
 }
 
 function warehouseLocationProperties(settlement) {
-  if (!settlement.DeliveryCity) {
-    // getSettlements can provide a valid settlement Ref without a delivery
-    // city Ref. They are distinct identifiers and must not be interchanged.
-    return { SettlementRef: settlement.Ref };
-  }
-  return {
-    CityRef: settlement.DeliveryCity,
-    SettlementRef: settlement.Ref,
-    CityName: recipientCityName(settlement.MainDescription || settlement.Description || settlement.Present)
-  };
+  // Use one locator. Nova Poshta can return an empty list when asked for
+  // CityRef, SettlementRef and CityName together (e.g. Vasylkiv), even when
+  // each exact ref works alone. A SettlementRef identifies the actual
+  // operator-selected place, while multiple places can share a DeliveryCity.
+  const ref = cleanText(settlement?.Ref, 60);
+  if (ref) return { SettlementRef: ref };
+  const legacyCity = cleanText(settlement?.DeliveryCity, 60);
+  if (legacyCity) return { CityRef: legacyCity };
+  throw new Error('nova_poshta_city_not_found');
 }
 
 export async function listNovaPoshtaWarehouses(cityValue, options = {}) {
