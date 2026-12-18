@@ -6,7 +6,8 @@ import { checkboxDeliveryAdvanceId } from '../netlify/lib/checkbox-delivery-link
 import { linkedCheckoutPreview } from '../netlify/lib/checkbox-delivery-linked.js';
 
 async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongChain = false, callback,
-  stale = false, mutateDuringCarrier = false, createdBeforeCutover = false, closedShift = false } = {}) {
+  stale = false, mutateDuringCarrier = false, createdBeforeCutover = false, closedShift = false,
+  advancePaused = false } = {}) {
   const mixed = mode === 'linked';
   const id = mixed ? 'MIVA-SYNTHETIC-LINKED' : 'MIVA-SYNTHETIC-COD';
   const ttn = '20450000000011';
@@ -27,6 +28,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     TELEGRAM_OPERATOR_CHAT_IDS: '42,99', MIVA_MONOBANK_OPERATOR_CHAT_IDS: '42,99',
     NOVA_POSHTA_API_KEY: 'synthetic-carrier-key', MIVA_CHECKBOX_DELIVERY_PILOT: mixed ? undefined : `${id}@${new Date(Date.now() - 10_000).toISOString()}`,
     MIVA_CHECKBOX_LINKED_START_AT: mixed ? new Date(Date.now() - 10_000).toISOString() : undefined,
+    MIVA_CHECKBOX_LINKED_ADVANCE_MODE: advancePaused ? undefined : 'enabled',
     MIVA_CHECKBOX_DELIVERY_CASH_REGISTER_ID: mixed ? undefined : registerId, MIVA_CHECKBOX_DELIVERY_TAX_CODE: '8',
     MIVA_CHECKBOX_LINKED_FISCAL_REGISTER: mixed ? fiscalNumber : undefined,
     CHECKBOX_CASHIER_PIN: '654321', CHECKBOX_LICENSE_KEY: 'synthetic-cashier-license', NETLIFY_BLOBS_CONTEXT: undefined };
@@ -184,6 +186,20 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
 }
 
 test('one Telegram confirmation saves the new waybill, reserves it, then requests one Checkbox project', checkoutFixture);
+
+test('with automatic advances paused, Telegram saves the controlled waybill without any Checkbox call', () => checkoutFixture({
+  mode: 'linked', advancePaused: true, closedShift: true,
+  callback: async ({ click, messages, outbound, data, orderKey, attemptKey }) => {
+    assert.equal((await click('np_create')).statusCode, 200);
+    assert.deepEqual(outbound, ['waybill']);
+    const saved = JSON.parse(data.get(orderKey).text);
+    assert.equal(saved.ttn, '20450000000011');
+    assert.equal(saved.checkboxDeliveryIntent.state, 'linked_hold');
+    assert.equal(saved.receiptNumber, '');
+    assert.equal(data.has(attemptKey), false);
+    assert.match(messages.at(-1).text, /Автофіскалізація авансу на паузі/u);
+  }
+}));
 
 test('same Telegram click attests the card advance, issues it and links the actual TTN once', () => checkoutFixture({
   mode: 'linked', callback: async ({ click, messages, outbound, data, orderKey, attemptKey }) => {

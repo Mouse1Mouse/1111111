@@ -12,6 +12,7 @@ const projectId = '1aec0ff7-bffc-4dca-8032-4286ee9e67f7';
 const now = () => Date.parse('2026-12-15T11:53:00.000Z');
 const advanceId = checkboxDeliveryAdvanceId(ttn);
 const envFixture = () => ({ CONTEXT: 'production', MIVA_CHECKBOX_LINKED_START_AT: '2026-12-14T19:51:54.758Z',
+  MIVA_CHECKBOX_LINKED_ADVANCE_MODE: 'enabled',
   MIVA_CHECKBOX_LINKED_FISCAL_REGISTER: '4000000009', MIVA_CHECKBOX_DELIVERY_TAX_CODE: '8',
   MIVA_CHECKBOX_LINKED_AUTO_OPEN: 'enabled', CHECKBOX_CASHIER_PIN: '654321', CHECKBOX_LICENSE_KEY: 'synthetic-only-license',
   MIVA_CHECKBOX_LINKED_RECOVERY: `${ttn}@20000@165000@2026-12-15T12:15:00.000Z` });
@@ -135,6 +136,24 @@ test('exactly confirmed existing advance permits one link and never resends the 
     assert.equal(events.includes('reserve'), false);
     assert.equal(events.includes('post-project'), true);
   }
+});
+
+test('pause blocks new and recovery advances but preserves project-only recovery', async () => {
+  const regular = fixture({ regular: true });
+  delete regular.env.MIVA_CHECKBOX_LINKED_ADVANCE_MODE;
+  assert.deepEqual(await regular.submit(), { kind: 'advance_paused' });
+  assert.deepEqual(regular.events, []);
+
+  const missing = fixture();
+  delete missing.env.MIVA_CHECKBOX_LINKED_ADVANCE_MODE;
+  assert.deepEqual(await missing.run(), { kind: 'advance_paused' });
+  assert.ok(!missing.events.some(e => e.startsWith('post') || e.startsWith('reserve')));
+
+  const confirmed = fixture({ projectOnly: true, mode: 'confirmed', state: 'project_reserved' });
+  delete confirmed.env.MIVA_CHECKBOX_LINKED_ADVANCE_MODE;
+  assert.deepEqual(await confirmed.run(), { kind: 'created' });
+  assert.equal(confirmed.events.includes('post-project'), true);
+  assert.equal(confirmed.events.includes('post-advance'), false);
 });
 
 test('possible manual advance, possible project, missing authority or lost prior send never writes', async () => {

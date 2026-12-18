@@ -51,7 +51,7 @@ import {
 import { createCheckboxDeliveryAttemptStore } from '../lib/checkbox-delivery-attempt.js';
 import {
   acceptLinkedCheckoutAdvance, checkLinkedCheckoutBeforeWaybill, eligibleLinkedCheckout, holdsLinkedCheckboxReceipt, linkedCheckoutNotice,
-  linkedCheckoutPreview, planLinkedCheckout, registerLinkedCheckout
+  linkedAdvancePaused, linkedCheckoutPreview, planLinkedCheckout, registerLinkedCheckout
 } from '../lib/checkbox-delivery-linked.js';
 import {
   confirmFiscalReceiptCatalog,
@@ -884,7 +884,9 @@ function shipmentPreviewHtml(shipment) {
     `💵 Післяплата NovaPay: <b>${money(shipment.codAmount)}</b>`,
     ...(shipment.linkedCheckout ? [
       `🧾 Уже отриманий аванс: <b>${money(shipment.linkedCheckout.prepaymentKopecks / 100)}</b>`,
-      '«Створити ТТН» підтверджує, що аванс уже отримано й чек на нього ще не пробивали. Бот оформить чек і підготує проєкт на залишок.'
+      linkedAdvancePaused()
+        ? '«Створити ТТН» підтверджує, що аванс отримано. Автоматичний чек і проєкт на залишок вимкнені; їх потрібно опрацювати вручну.'
+        : '«Створити ТТН» підтверджує, що аванс уже отримано й чек на нього ще не пробивали. Бот оформить чек і підготує проєкт на залишок.'
     ] : []),
     `🚛 Доставку оплачує: <b>${shipment.deliveryPayer === 'Sender' ? 'MIVA' : 'клієнт'}</b>`,
     shipment.sender.cityDescription && shipment.sender.warehouseNumber
@@ -2603,6 +2605,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
     let checkboxPilot = null;
     let linkedPrepared = null;
     let linkedSelected = false;
+    let linkedFiscalPaused = false;
     try {
       let checkout = null;
       let checkoutStorage = null;
@@ -2628,7 +2631,8 @@ async function handleCallback(bot, callback, lambdaEvent) {
         checkoutEtag = fresh.etag;
         shippingOrder = checkout.order;
         const readiness = await checkLinkedCheckoutBeforeWaybill(checkout);
-        if (readiness.kind !== 'register_ready') {
+        linkedFiscalPaused = readiness.kind === 'advance_paused';
+        if (readiness.kind !== 'register_ready' && !linkedFiscalPaused) {
           try { await releaseAction('create-ttn', id); } catch {}
           await replaceOrSendMessage(bot, chatId, messageId,
             `ТТН не створено. ${linkedCheckoutNotice(readiness)}${readiness.kind === 'shift_unverified'
@@ -2686,7 +2690,8 @@ async function handleCallback(bot, callback, lambdaEvent) {
         waybill.estimatedDeliveryDate ? `Орієнтовна доставка: <b>${escapeHtml(waybill.estimatedDeliveryDate)}</b>` : '',
         'Натисніть кнопку етикетки нижче, щоб отримати PDF зі штрихкодом.',
         '',
-        linkedSelected ? (linkedPrepared ? '⏳ Оформлюю чек авансу й проєкт на залишок у Checkbox.'
+        linkedSelected ? (linkedFiscalPaused ? linkedCheckoutNotice({ kind: 'advance_paused' })
+          : linkedPrepared ? '⏳ Оформлюю чек авансу й проєкт на залишок у Checkbox.'
           : linkedCheckoutNotice(linked.kind === 'not_selected' ? { kind: 'not_eligible' } : linked))
           : pilot.kind === 'prepared' ? '⏳ Окремо створюю проєкт Checkbox Delivery для цієї ТТН.'
           : deliveryPreview ? formatNewCheckboxDeliveryPreview(deliveryPreview) : Number(updated.codAmount) > 0
@@ -2724,7 +2729,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
         { reply_markup: { inline_keyboard: [[{ text: '✍️ Ввести ТТН вручну', callback_data: `ttn:${id}` }]] } }
       );
     }
-    if (linkedPrepared) {
+    if (linkedPrepared && !linkedFiscalPaused) {
       let result;
       try {
         result = await registerLinkedCheckout({ prepared: linkedPrepared, lambdaEvent, readOrder: async orderId => {

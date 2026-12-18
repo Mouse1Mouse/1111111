@@ -6,6 +6,7 @@ import { createWaybillClaim } from '../netlify/lib/nova-poshta-claim.js';
 const start = '2026-12-14T18:00:00.000Z';
 const preClose = Date.parse('2026-12-14T20:45:00.000Z');
 const makeEnv = () => ({ MIVA_CHECKBOX_LINKED_START_AT: start, MIVA_CHECKBOX_LINKED_AUTO_OPEN: 'enabled',
+  MIVA_CHECKBOX_LINKED_ADVANCE_MODE: 'enabled',
   MIVA_CHECKBOX_LINKED_FISCAL_REGISTER: '4000000009', MIVA_CHECKBOX_DELIVERY_TAX_CODE: '8',
   CHECKBOX_CASHIER_PIN: '654321', CHECKBOX_LICENSE_KEY: 'synthetic-only-license' });
 const accepted = { preview: { start } };

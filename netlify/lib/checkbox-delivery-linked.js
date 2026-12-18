@@ -24,6 +24,12 @@ const PROJECT_RECOVERY_MIN_AGE_MS = 60 * 1000;
 const PROJECT_RETRY_COOLDOWN_MS = 3 * 60 * 1000;
 const PROJECT_RETRY_MAX_MS = 60 * 60 * 1000;
 
+// Paused by default while automatic linking after an advance is investigated.
+// Previously confirmed advances can still complete their project-only path.
+export function linkedAdvancePaused(env = process.env) {
+  return env.MIVA_CHECKBOX_LINKED_ADVANCE_MODE !== 'enabled';
+}
+
 export function linkedRegisterShiftKey(registerRef, now) {
   if ((!FISCAL_NUMBER.test(registerRef ?? '') && !UUID.test(registerRef ?? '')) || !Number.isFinite(now)) return null;
   const day = kyivDay(now);
@@ -159,6 +165,7 @@ export async function checkLinkedCheckoutBeforeWaybill(accepted, {
 } = {}) {
   const selected = rollout(env, now());
   if (!selected || accepted?.preview?.start !== selected.start) return safe('not_configured');
+  if (linkedAdvancePaused(env)) return safe('advance_paused');
   if (env.MIVA_CHECKBOX_LINKED_AUTO_OPEN !== 'enabled') return verify({ config: selected.config, timeoutMs: 4400, onDiagnostic });
   const start = now();
   if (closeWindow(start)) return safe('shift_closing_window');
@@ -244,6 +251,7 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent,
   const { intent } = prepared;
   const selected = rollout(env, now());
   if (!selected || intent.start !== selected.start || intent.registerRef !== selected.registerRef) return safe('not_configured');
+  if (!recovery && linkedAdvancePaused(env)) return safe('advance_paused');
   const recoveryActive = () => {
     if (!recovery) return true;
     if (recovery.automatic === true) return (env.CONTEXT === undefined || env.CONTEXT === 'production') &&
@@ -329,6 +337,7 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent,
       if (['possible_existing_project', 'possible_existing_receipt'].includes(checked?.kind)) return safe(checked.kind);
       if (checked?.kind !== 'recovery_clear') return safe('recovery_history_unverified');
       if (advance.kind === 'advance_absent') {
+        if (linkedAdvancePaused(env)) return safe('advance_paused');
         const readiness = await verifyRegister({ config: selected.config, timeoutMs: base.timeoutMs, onDiagnostic,
           acceptShiftOpenedAt: openedAt => fiscalDayMatches(openedAt, now()) });
         if (readiness?.kind !== 'register_ready') return safe(readiness?.kind ?? 'shift_unverified');
@@ -348,12 +357,13 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent,
     if (step?.kind !== 'claimed' || !step.etag) return safe(step?.kind === 'already_claimed' ? 'already_claimed' : 'claim_unverified');
   }
   if (!advance) {
+    if (linkedAdvancePaused(env)) return safe('advance_paused');
     try { advance = await sendAdvance({ ...base,
       acceptShiftOpenedAt: (recovery || env.MIVA_CHECKBOX_LINKED_AUTO_OPEN === 'enabled')
         ? openedAt => fiscalDayMatches(openedAt, now()) : undefined,
       // Complete a checkout started before 23:25, but do not begin an advance
       // as the 23:30 auto-close approaches. The deferred link can still finish.
-      beforeCreate: async () => await beforeCreate() &&
+      beforeCreate: async () => !linkedAdvancePaused(env) && await beforeCreate() && !linkedAdvancePaused(env) &&
         (env.MIVA_CHECKBOX_LINKED_AUTO_OPEN !== 'enabled' || !closeWindow(now(), 29))
     }); } catch { return safe('advance_unknown'); }
   }
@@ -460,6 +470,7 @@ export async function retryRateLimitedLinkedProject({ readOrder, lambdaEvent }, 
 }
 
 const MESSAGES = {
+  advance_paused: 'Автофіскалізація авансу на паузі. Для цієї ТТН бот не створив авансовий чек і проєкт на залишок; опрацюйте їх у Checkbox вручну.',
   not_eligible: 'Дані картки не підійшли для пов’язаних чеків. Чек авансу й проєкт не створювали.',
   not_configured: 'Касу або запуск не налаштовано. Чек авансу й проєкт не створювали.',
   order_unverified: 'Збережена картка не збігається з підтвердженою. Чек не запитували.',
