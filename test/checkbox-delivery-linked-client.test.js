@@ -46,7 +46,7 @@ const chain = {
 };
 const project = {
   id: projectId, ettnNumber: ttn, cashRegister: { id: registerId }, status: 'created',
-  totalSum: 0, receiptRelationId: relationId, provider: 'novapost'
+  totalSum: 155000, receiptRelationId: relationId, provider: 'novapost'
 };
 const paths = {
   register: '/api/v1/cash-registers/info',
@@ -455,7 +455,7 @@ test('polling preserves known pending on deadline but never treats a malformed n
   assert.deepEqual(callPaths(malformed), [paths.register, paths.login, paths.receipt, paths.receipt]);
 });
 
-test('links only the confirmed advance, using the official 0 placeholder and relationId at the root and beside payments', async () => {
+test('links only the confirmed advance and sends its exact verified balance, not zero or the full amount', async () => {
   const fake = provider();
   assert.deepEqual(await execute(link, fake, { advanceProof: ready }),
     { kind: 'created', projectId, ttn, receiptId, relationId });
@@ -463,10 +463,13 @@ test('links only the confirmed advance, using the official 0 placeholder and rel
   assert.equal(fake.calls.at(-1).method, 'POST');
   assert.deepEqual(fake.calls.at(-1).body, {
     provider: 'novapost', receiptRelationId: relationId, senderPhone: '380001234567',
-    receipt_body: { relationId, payments: [{ value: 0, type: 'ETTN', label: 'Експрес-накладна', ettn: ttn }] }
+    receipt_body: { relationId, payments: [{ value: 155000, type: 'ETTN', label: 'Експрес-накладна', ettn: ttn }] }
   });
   assert.ok(!fake.calls.some(x => x.path === paths.advance));
 });
+
+const diagnosticSummary = ({stage, reason, httpStatus}) => ({ stage, reason,
+  ...(httpStatus === undefined ? {} : { httpStatus }) });
 
 test('optional outer relation may be absent only when the project response proves its exact nested relation', async () => {
   for (const [outer, nested, confirmed] of [
@@ -485,7 +488,8 @@ test('optional outer relation may be absent only when the project response prove
     const diagnostics = [];
     assert.deepEqual(await execute(link, fake, { advanceProof: ready, onDiagnostic: item => diagnostics.push(item) }),
       confirmed ? { kind: 'created', projectId, ttn, receiptId, relationId } : { kind: 'outcome_unknown', receiptId });
-    assert.deepEqual(diagnostics, confirmed ? [] : [{ stage: 'project_post', reason: 'project_relation_unverified', httpStatus: 200 }]);
+    assert.deepEqual(diagnostics.map(diagnosticSummary), confirmed ? [] :
+      [{ stage: 'project_post', reason: 'project_relation_unverified', httpStatus: 200 }]);
     assert.deepEqual(callPaths(fake), [paths.register, paths.login, paths.receipt, paths.chain, paths.project]);
   }
 });
@@ -513,7 +517,13 @@ test('diagnoses linked project failures without exposing provider fields or chan
     const diagnostics = [];
     const expected = options.advanceProof === null ? { kind } : { kind, receiptId };
     assert.deepEqual(await execute(link, fake, { advanceProof: ready, ...options, onDiagnostic: item => diagnostics.push(item) }), expected);
-    assert.deepEqual(diagnostics, [{ stage, reason, ...(httpStatus === undefined ? {} : { httpStatus }) }]);
+    assert.deepEqual(diagnostics.map(diagnosticSummary), [{ stage, reason, ...(httpStatus === undefined ? {} : { httpStatus }) }]);
+    for (const diagnostic of diagnostics) {
+      const logged = JSON.stringify(diagnostic);
+      for (const privateValue of [privateData.message, receiptId, relationId, token, ttn, order.phone, config.licenseKey]) {
+        assert.ok(!logged.includes(privateValue));
+      }
+    }
     assert.equal(callPaths(fake).filter(item => item === paths.project).length, kind === 'outcome_unknown' ? 1 : 0);
     assert.ok(!callPaths(fake).includes(paths.advance));
   }
@@ -541,9 +551,39 @@ test('only an explicit project rate limit is classified as retryable; never rese
     assert.deepEqual(await execute(link, fake, { advanceProof: ready, onDiagnostic: x => diagnostics.push(x) }),
       expected === null ? { kind: 'outcome_unknown', receiptId } :
         { kind: 'project_rate_limited', receiptId, retryAfterMs: expected });
-    assert.deepEqual(diagnostics, [{ stage: 'project_post',
+    assert.deepEqual(diagnostics.map(diagnosticSummary), [{ stage: 'project_post',
       reason: expected === null ? 'project_create_http' : 'project_rate_limited', httpStatus: status }]);
     assert.deepEqual(callPaths(fake), [paths.register, paths.login, paths.receipt, paths.chain, paths.project]);
+  }
+});
+
+test('Checkbox amount rejection is logged with checked and submitted sums, but never retried or logged verbatim', async () => {
+  const providerMessage = 'Сума накладної відрізняється від суми чека.';
+  for (const contentType of ['application/json', 'application/problem+json; charset=UTF-8']) {
+    const diagnostics = [];
+    const fake = provider({ [paths.project]: () => Response.json({
+      detail: `#400: ${providerMessage} Private: ${ttn} ${order.email} ${token}`,
+      errors: ['Nova Poshta: Too many requests']
+    }, { status: 400, headers: { 'Content-Type': contentType, 'Retry-After': '60' } }) });
+    assert.deepEqual(await execute(link, fake, { advanceProof: ready, onDiagnostic: x => diagnostics.push(x) }),
+      { kind: 'project_amount_rejected', receiptId });
+    assert.deepEqual(diagnostics, [{ stage: 'project_post', reason: 'provider_waybill_amount_mismatch', httpStatus: 400,
+      ttnLast4: '0011', orderKopecks: 175000, advanceKopecks: 20000, expectedCodKopecks: 155000,
+      chainLeftKopecks: 155000, projectSentKopecks: 155000, providerMessage }]);
+    assert.deepEqual(callPaths(fake), [paths.register, paths.login, paths.receipt, paths.chain, paths.project]);
+  }
+});
+
+test('zero or a different amount returned by Checkbox is not proof of a correctly saved project', async () => {
+  for (const totalSum of [0, 175000, 154999]) {
+    const fake = provider({ [paths.project]: () => Response.json({ ...project, totalSum }) });
+    const diagnostics = [];
+    assert.deepEqual(await execute(link, fake, { advanceProof: ready, onDiagnostic: x => diagnostics.push(x) }),
+      { kind: 'outcome_unknown', receiptId });
+    assert.equal(diagnostics[0].reason, 'project_amount_mismatch');
+    assert.equal(diagnostics[0].projectSentKopecks, 155000);
+    assert.equal(diagnostics[0].returnedProjectKopecks, totalSum);
+    assert.equal(callPaths(fake).filter(x => x === paths.project).length, 1);
   }
 });
 

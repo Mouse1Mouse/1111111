@@ -224,6 +224,12 @@ test('scheduled retry only links a due project after fresh receipt/absence proof
   assert.deepEqual(events, ['probe-id', 'check-project-history', 'reserve-project', 'post-project']);
 });
 
+test('a provider amount rejection leaves the confirmed advance intact and never queues a retry', async () => {
+  const { submit, events } = fixture({ regular: true, projectKind: 'project_amount_rejected', retryAfterMs: 180_000 });
+  assert.deepEqual(await submit(), { kind: 'project_amount_rejected' });
+  assert.deepEqual(events, ['post-advance', 'record-advance', 'claim-project', 'post-project']);
+});
+
 test('scheduled recovery does not link an existing, unverified, old or not-yet-due project', async () => {
   for (const patch of [{ due: undefined }, { due: '2026-12-15T11:54:00.000Z' },
     { due: '2026-12-15T10:52:00.000Z' }, { history: 'possible_existing_project' },

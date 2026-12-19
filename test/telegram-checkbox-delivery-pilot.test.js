@@ -139,7 +139,8 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
       assert.equal(payload.receiptRelationId, relationId);
       assert.equal(payload.receipt_body.relationId, relationId);
       assert.equal(payload.receipt_body.payments[0].ettn, ttn);
-      return Response.json({ id: projectId, ettnNumber: ttn, receiptRelationId: relationId, totalSum: 0,
+      assert.equal(payload.receipt_body.payments[0].value, 155000);
+      return Response.json({ id: projectId, ettnNumber: ttn, receiptRelationId: relationId, totalSum: 155000,
         cashRegister: { id: registerId }, status: 'created' });
     }
     assert.equal(url.pathname, '/api/v1/ettn', 'only a deferred project, never a receipt or SMS endpoint');

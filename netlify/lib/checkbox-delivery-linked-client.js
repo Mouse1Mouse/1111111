@@ -14,6 +14,7 @@ const EMAIL = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,63}$/iu;
 const OPAQUE = /^[a-z0-9][a-z0-9_.:-]{0,255}$/iu;
 const IBAN_LABEL = 'З поточного рахунку';
 const ETTN_LABEL = 'Експрес-накладна';
+export const ETTN_AMOUNT_MISMATCH_MESSAGE = 'Сума накладної відрізняється від суми чека.';
 const MAX_REPLY_BYTES = 192 * 1024;
 const DEFAULT_TIMEOUT_MS = 8500;
 const PENDING_READ_PAUSES_MS = [300, 800];
@@ -37,11 +38,20 @@ const timestamp = value => typeof value === 'string' && value.length <= 40 && Nu
 const safe = (kind, fields) => Object.freeze({ kind, ...fields });
 const only = (object, keys) => record(object) && Object.keys(object).every(key => keys.includes(key));
 
-// Checkbox can wrap the carrier's throttle as a 400. Do not retry an
-// ordinary 400, an unparseable response, or a request with an unknown outcome.
-function markedCarrierThrottle(data) {
-  const messages = [data?.message, data?.detail, ...(Array.isArray(data?.errors) ? data.errors.slice(0, 5) : [])];
-  return messages.some(value => typeof value === 'string' && value.length <= 512 &&
+// Match known provider wording, but never put arbitrary upstream text in a log.
+function projectErrorMessages(data) {
+  const errors = Array.isArray(data?.errors) ? data.errors.slice(0, 5) : [];
+  return [data?.message, data?.detail, ...errors.flatMap(error => [error, error?.message, error?.detail, error?.msg])]
+    .filter(value => typeof value === 'string' && value.length <= 512);
+}
+
+function reportedAmountMismatch(messages) {
+  return messages.some(value => /сума\s+накладної\s+відрізняється\s+від\s+суми\s+чек[ау]/iu.test(value));
+}
+
+// The carrier's explicit throttle is retryable; generic or amount-related 400s are not.
+function markedCarrierThrottle(messages) {
+  return messages.some(value =>
     /(?:\bnov[ao][ -]?(?:post|poshta)\b|нов(?:а|ої|ою) пошт(?:а|и|ою))/iu.test(value) &&
     /(?:\btoo many requests\b|\brate limit(?: exceeded| reached)\b|перевищено ліміт (?:запитів|кількості запитів)|забагато запитів)/iu.test(value));
 }
@@ -150,8 +160,10 @@ function copyPlan(plan) {
   };
 }
 
-async function readJson(response) {
-  if (!response?.body?.getReader || !/^application\/json(?:\s*;|$)/iu.test(response.headers?.get('content-type') || '') ||
+async function readJson(response, { problem = false } = {}) {
+  const contentType = response?.headers?.get('content-type') || '';
+  if (!response?.body?.getReader || !(/^application\/json(?:\s*;|$)/iu.test(contentType) ||
+      (problem && /^application\/problem\+json(?:\s*;|$)/iu.test(contentType))) ||
       Number(response.headers.get('content-length')) > MAX_REPLY_BYTES) {
     try { void response?.body?.cancel().catch(() => {}); } catch {}
     return null;
@@ -335,11 +347,21 @@ async function run({
   beforeCreate = () => true, advanceProof, waitForPending = false, autoOpen, acceptShiftOpenedAt, onDiagnostic,
   since, excludeReceiptId, now = Date.now
 } = {}, step) {
+  let plan, projectSentKopecks, chainLeftKopecks, returnedProjectKopecks;
   const diagnostic = (stage, reason, status) => {
     if (typeof onDiagnostic !== 'function') return;
     const httpStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
     try { void Promise.resolve(onDiagnostic(Object.freeze({ stage, reason,
-      ...(httpStatus === undefined ? {} : { httpStatus }) }))).catch(() => {}); }
+      ...(httpStatus === undefined ? {} : { httpStatus }),
+      ...(step === 'project' && plan && /^(?:project_chain|project_post)$/u.test(stage) ? {
+        ttnLast4: plan.ttn.slice(-4), orderKopecks: plan.totalKopecks, advanceKopecks: plan.prepaymentKopecks,
+        expectedCodKopecks: plan.codKopecks,
+        ...(chainLeftKopecks === undefined ? {} : { chainLeftKopecks }),
+        ...(projectSentKopecks === undefined ? {} : { projectSentKopecks }),
+        ...(returnedProjectKopecks === undefined ? {} : { returnedProjectKopecks })
+      } : {}),
+      ...(reason === 'provider_waybill_amount_mismatch' ? { providerMessage: ETTN_AMOUNT_MISMATCH_MESSAGE } : {})
+    }))).catch(() => {}); }
     catch { /* Diagnostics cannot affect the fiscal request. */ }
   };
   if (!validConfig(config) || typeof fetchImpl !== 'function' || typeof beforeCreate !== 'function' ||
@@ -347,7 +369,6 @@ async function run({
     if (step === 'project') diagnostic('project_setup', 'configuration_unverified');
     return safe('not_configured');
   }
-  let plan;
   if (step === 'preflight') {
     if (!validTax(config.taxCode)) return safe('tax_unverified');
     if (autoOpen != null && (!uuid(autoOpen.shiftId) || typeof autoOpen.beforeOpen !== 'function' ||
@@ -391,6 +412,7 @@ async function run({
         phase = 'not_sent';
         if (await beforeCreate() !== true || controller.signal.aborted) return null;
         phase = 'outcome_unknown';
+        if (projectErrors) projectSentKopecks = body.receipt_body.payments[0].value;
       }
       if (open) {
         phase = 'shift_open_not_sent';
@@ -402,15 +424,15 @@ async function run({
         signal: controller.signal, redirect: 'error',
         ...(body === undefined ? {} : { body: JSON.stringify(body) })
       });
-      const readBody = response?.status === expected || (readAbsence && response?.status === 404) ||
-        (projectErrors && response?.status === 400);
+      const readProjectError = projectErrors && [400, 404, 409, 422].includes(response?.status);
+      const readBody = response?.status === expected || (readAbsence && response?.status === 404) || readProjectError;
       if (controller.signal.aborted || response?.redirected || !readBody) {
         try { void response?.body?.cancel().catch(() => {}); } catch {}
         const status = controller.signal.aborted || response?.redirected ? 0 : response?.status;
         return { status, ...(projectErrors && status === 429
           ? { retryAfter: response.headers?.get('retry-after') } : {}) };
       }
-      return { status: response.status, data: await readJson(response),
+      return { status: response.status, data: await readJson(response, { problem: readProjectError }),
         ...(projectErrors && response.status === 400 ? { retryAfter: response.headers?.get('retry-after') } : {}) };
     });
     return Promise.race([pending, deadline]);
@@ -626,18 +648,21 @@ async function run({
     }
     projectStage = 'project_chain';
     const chain = await request(`/api/v1/prepayment-receipts/${encodeURIComponent(proof.relationId)}`, 'GET', 200, { token });
+    if (chain?.status === 200 && (chain.data?.left_to_pay === 0 || cents(chain.data?.left_to_pay))) {
+      chainLeftKopecks = chain.data.left_to_pay;
+    }
     const chainFailure = chain?.status === 200 ? chainProblem(chain.data, plan, proof) : 'chain_http';
     if (chainFailure) {
       diagnostic(projectStage, chainFailure, chain?.status);
       return safe(phase, identity);
     }
-    // The verified relation (not "0 грн") carries the remaining sum into the
-    // linked project. Both current request schema and the Wiki JSON place
-    // relationId beside payments, never inside a payment object.
+    // The linked-check example uses a zero placeholder, but production can
+    // compare the submitted amount with the carrier's collection amount.
+    // Send the verified balance in kopecks, never the gross total or advance.
     const payload = {
       provider: 'novapost', receiptRelationId: proof.relationId, senderPhone: plan.senderPhone,
       receipt_body: {
-        payments: [{ value: 0, type: 'ETTN', label: ETTN_LABEL, ettn: plan.ttn }],
+        payments: [{ value: chainLeftKopecks, type: 'ETTN', label: ETTN_LABEL, ettn: plan.ttn }],
         relationId: proof.relationId, ...(plan.delivery ? { delivery: plan.delivery } : {})
       }
     };
@@ -649,7 +674,12 @@ async function run({
       return safe(phase, identity);
     }
     if (response?.status !== 200) {
-      if (response?.status === 429 || (response?.status === 400 && markedCarrierThrottle(response.data))) {
+      const messages = projectErrorMessages(response?.data);
+      if (reportedAmountMismatch(messages)) {
+        diagnostic(projectStage, 'provider_waybill_amount_mismatch', response.status);
+        return safe('project_amount_rejected', identity);
+      }
+      if (response?.status === 429 || (response?.status === 400 && markedCarrierThrottle(messages))) {
         diagnostic(projectStage, 'project_rate_limited', response.status);
         return safe('project_rate_limited', { ...identity, retryAfterMs: retryAfterMs(response.retryAfter, now) });
       }
@@ -657,6 +687,7 @@ async function run({
       return safe(phase, identity);
     }
     const created = response.data;
+    if (created?.totalSum === 0 || cents(created?.totalSum)) returnedProjectKopecks = created.totalSum;
     const projectId = uuid(created?.id);
     // BaseEttnResponse does not require the outer receiptRelationId. In its
     // absence require independent exact proof in receiptBody; neither an
@@ -671,7 +702,7 @@ async function run({
           : uuid(created.cashRegister?.id) !== registerId ? 'project_register_mismatch'
             : (created.rawError != null && created.rawError !== '') ? 'project_reported_error'
               : !matches(created.status, /^created$/iu) ? 'project_status_unverified'
-                : (created.totalSum !== 0 && created.totalSum !== plan.codKopecks) ? 'project_amount_mismatch'
+                : created.totalSum !== plan.codKopecks ? 'project_amount_mismatch'
                   : (created.provider != null && created.provider !== 'novapost') ? 'project_provider_mismatch' : null;
     if (responseProblem) {
       diagnostic(projectStage, responseProblem, 200);

@@ -6,7 +6,8 @@ import { claimLinkedShiftOpen } from './nova-poshta-claim.js';
 import { ORDER_STATUSES, markPrepaymentReceived } from './order-core.js';
 import {
   buildCheckboxLinkedDeliveryPlan, createCheckboxAdvanceReceipt, createCheckboxLinkedDeliveryProject,
-  probeCheckboxAdvanceReceipt, probeCheckboxProjectRecovery, probeCheckboxRecovery, readCheckboxAdvanceReceipt, verifyLinkedCheckoutRegister
+  ETTN_AMOUNT_MISMATCH_MESSAGE, probeCheckboxAdvanceReceipt, probeCheckboxProjectRecovery, probeCheckboxRecovery,
+  readCheckboxAdvanceReceipt, verifyLinkedCheckoutRegister
 } from './checkbox-delivery-linked-client.js';
 import { checkboxDeliveryAdvanceId, createCheckboxDeliveryLinkedAttemptStore } from './checkbox-delivery-linked-attempt.js';
 
@@ -197,13 +198,19 @@ export async function checkLinkedCheckoutBeforeWaybill(accepted, {
   return result;
 }
 
-function logLinkedShiftDiagnostic({ stage, reason, httpStatus } = {}) {
-  // Adapter emits only fixed diagnostic codes. Do not include receipt/order
-  // data, the raw provider response, credentials, or request details.
+function logLinkedShiftDiagnostic({ stage, reason, httpStatus, ttnLast4, ...diagnostic } = {}) {
+  // Only fixed codes, masked TTN and bounded amount fields. Never log the full
+  // payload, upstream error body, credentials, contacts, or receipt identifiers.
   if (!/^(?:advance_shift|preflight_shift|advance_probe|project_(?:setup|register|auth|advance|chain|post))$/u.test(stage ?? '') ||
       !/^[a-z][a-z0-9_]{0,60}$/u.test(reason ?? '')) return;
-  console.info('checkbox_linked_verification', { stage, reason,
-    ...((Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599) ? { httpStatus } : {}) });
+  const amounts = Object.fromEntries(['orderKopecks', 'advanceKopecks', 'expectedCodKopecks',
+    'chainLeftKopecks', 'projectSentKopecks', 'returnedProjectKopecks'].filter(key =>
+    Number.isSafeInteger(diagnostic[key]) && diagnostic[key] >= 0 && diagnostic[key] < 100_000_000_000
+  ).map(key => [key, diagnostic[key]]));
+  console.info('checkbox_linked_verification', JSON.stringify({ stage, reason,
+    ...((Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599) ? { httpStatus } : {}),
+    ...(/^\d{4}$/u.test(ttnLast4 ?? '') ? { ttn: `…${ttnLast4}` } : {}), ...amounts,
+    ...(reason === 'provider_waybill_amount_mismatch' ? { providerMessage: ETTN_AMOUNT_MISMATCH_MESSAGE } : {}) }));
 }
 
 export function holdsLinkedCheckboxReceipt(order) {
@@ -397,6 +404,7 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent,
   let project;
   try { project = await sendProject({ ...base, advanceProof: advance }); }
   catch { return safe('project_unknown'); }
+  if (project?.kind === 'project_amount_rejected') return safe('project_amount_rejected');
   if (!recovery && project?.kind === 'project_rate_limited' && project.receiptId === advance.receiptId &&
       Number.isFinite(project.retryAfterMs) && project.retryAfterMs >= 0 && project.retryAfterMs <= PROJECT_RETRY_MAX_MS) {
     const time = now();
@@ -493,6 +501,7 @@ const MESSAGES = {
   advance_pending: 'Checkbox ще не підтвердив фіскалізацію авансу. Проєкту на залишок поки немає. Не пробивайте аванс повторно.',
   advance_confirmed_project_not_sent: 'Аванс фіскалізовано, але проєкт на залишок не надіслано. Не пробивайте аванс повторно.',
   project_retry_queued: 'Аванс фіскалізовано. Доставка тимчасово обмежила запити; бот спробує прив’язати залишок після паузи. Не дублюйте аванс.',
+  project_amount_rejected: 'Аванс фіскалізовано. Checkbox відхилив проєкт: сума контролю оплати в ТТН не збігається із сумою чека. Звірте залишок у Новій пошті та «Доставці». Автоматичного повтору не буде; аванс не дублюйте.',
   project_unknown: 'Аванс фіскалізовано, статус проєкту на залишок невідомий. Не дублюйте; звірте цю ТТН у Checkbox → Доставка.',
   created: 'Аванс фіскалізовано. Проєкт на залишок прив’язано до ТТН. Фінальний чек — після вручення; зараз його ще не підтверджено.'
 };
