@@ -230,9 +230,9 @@ test('prepares an idempotent Checkbox fiscal draft only after all payments are c
   assert.match(formatFiscalReceiptDraftHtml(prepared), /MIVA-BED-200/);
 });
 
-test('contains the complete unique 24-item SOTA catalog', () => {
-  assert.equal(SOTA_PRODUCT_CATALOG.length, 24);
-  assert.equal(new Set(SOTA_PRODUCT_CATALOG.map((item) => item.sku)).size, 24);
+test('contains the complete unique 25-item SOTA catalog', () => {
+  assert.equal(SOTA_PRODUCT_CATALOG.length, 25);
+  assert.equal(new Set(SOTA_PRODUCT_CATALOG.map((item) => item.sku)).size, 25);
   assert.equal(SOTA_PRODUCT_CATALOG.every((item) => item.unit === 'шт'), true);
   assert.equal(SOTA_PRODUCT_CATALOG.every((item) => item.group === 'Постіль'), true);
   assert.equal(getCatalogProduct('MIVA-PILLOWCASE-50X70').price, 350);
@@ -295,6 +295,18 @@ test('creates separate fiscal lines for a bedding set and fitted sheet', () => {
   ]);
   assert.deepEqual(result.items.map((item) => item.totalAmount), [1850, 450]);
   assert.equal(result.status, 'matched');
+});
+
+test('matches a Telegram Euro card and a separately listed fitted sheet without counting its two pillowcases', () => {
+  const summary = 'комплект постільної білизни, Євро; наволочки (2 шт), 50/70; простирадло на резинці, 165/200/25; 2250 грн';
+  const result = matchOrderSummaryToCatalog(summary, 2250);
+  assert.equal(result.status, 'matched');
+  assert.deepEqual(result.items.map(item => [item.sku, item.quantity, item.unitPrice]), [
+    ['MIVA-BED-EURO', 1, 1800], ['MIVA-SHEET-FITTED-165X200X25', 1, 450]
+  ]);
+  assert.equal(matchOrderSummaryToCatalog(summary, 2249).status, 'needs_review');
+  assert.equal(matchOrderSummaryToCatalog(summary.replace('165/200/25', '166/200/25'), 2250).status, 'needs_review');
+  assert.equal(matchOrderSummaryToCatalog(summary.replace('165/200/25', '165/200/25, 2 шт'), 2700).status, 'matched');
 });
 
 test('matches one extra pillowcase without double-counting the standard pillowcases', () => {

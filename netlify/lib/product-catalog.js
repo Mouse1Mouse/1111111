@@ -1,6 +1,6 @@
 import { cleanText } from './order-core.js';
 
-export const PRODUCT_CATALOG_VERSION = '2026-12-16';
+export const PRODUCT_CATALOG_VERSION = '2026-12-19';
 
 const product = (sku, name, price, kind, size, aliases = []) => Object.freeze({
   sku,
@@ -46,6 +46,7 @@ export const SOTA_PRODUCT_CATALOG = Object.freeze([
   product('MIVA-SHEET-FITTED-140X200X20', 'Простирадло на резинці — 140×200×20 см', 250, 'fitted_sheet', '140x200x20'),
   product('MIVA-SHEET-FITTED-160X200X20', 'Простирадло на резинці — 160×200×20 см', 250, 'fitted_sheet', '160x200x20'),
   product('MIVA-SHEET-FITTED-160X200X30', 'Простирадло на резинці — 160×200×30 см', 450, 'fitted_sheet', '160x200x30'),
+  product('MIVA-SHEET-FITTED-165X200X25', 'Простирадло на резинці — 165×200×25 см', 450, 'fitted_sheet', '165x200x25'),
   product('MIVA-SHEET-FITTED-180X200X20', 'Простирадло на резинці — 180×200×20 см', 450, 'fitted_sheet', '180x200x20'),
   product('MIVA-SHEET-FITTED-180X200X30', 'Простирадло на резинці — 180×200×30 см', 450, 'fitted_sheet', '180x200x30'),
   product('MIVA-SHEET-FITTED-200X200X20', 'Простирадло на резинці — 200×200×20 см', 450, 'fitted_sheet', '200x200x20'),
@@ -118,6 +119,10 @@ function findBedSet(text, totalAmount, hasAdditionalItem) {
   for (const sku of ordered) {
     const item = CATALOG_BY_SKU.get(sku);
     if (item.aliases.some((alias) => text.includes(normalize(alias)))) return item;
+  }
+  // Telegram may put the standard size in its own clause, before the included pillowcases.
+  if (/(?:^|[,;:\-])\s*(?:розмір\s*[:\-]?\s*)?(?:євро|евро)(?=\s*(?:[,;]|$))/u.test(text)) {
+    return CATALOG_BY_SKU.get('MIVA-BED-EURO');
   }
 
   if (/2\s*x\s*145\s*x\s*220/u.test(text) && containsSize(text, '220x240')) {
@@ -199,7 +204,13 @@ export function getCatalogProduct(sku) {
 export function matchOrderSummaryToCatalog(itemsSummary, totalAmount) {
   const source = cleanText(itemsSummary, 1200);
   const text = normalize(source);
-  const [baseText, ...extras] = text.split(ADD_ON_MARKER);
+  const [unmarkedBase, ...explicitExtras] = text.split(ADD_ON_MARKER);
+  // A separately listed fitted sheet is a priced add-on to a named bedding set.
+  // Keep the included pillowcase count and its dimensions out of that line.
+  const [first, ...fittedExtras] = unmarkedBase.split(/;\s*(?=простирадло\s+на\s+(?:резинці|гумці)(?=[\s,.-]|$))/u);
+  const separateFittedSheets = fittedExtras.length > 0 && recognizedKinds(first).bedSet;
+  const baseText = separateFittedSheets ? first : unmarkedBase;
+  const extras = separateFittedSheets ? [...fittedExtras, ...explicitExtras] : explicitExtras;
   const kinds = recognizedKinds(baseText);
   // The explicit product phrase belongs to the add-on only when it follows
   // a named base item (e.g. a fitted sheet sold on its own still works).

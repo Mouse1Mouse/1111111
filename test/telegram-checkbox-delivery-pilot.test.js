@@ -7,8 +7,11 @@ import { linkedCheckoutPreview } from '../netlify/lib/checkbox-delivery-linked.j
 
 async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongChain = false, callback,
   stale = false, mutateDuringCarrier = false, createdBeforeCutover = false, closedShift = false,
-  advancePaused = false } = {}) {
+  advancePaused = false, fittedEuro = false } = {}) {
   const mixed = mode === 'linked';
+  const total = fittedEuro ? 2250 : 1750;
+  const advance = mixed ? 200 : 0;
+  const cod = total - advance;
   const id = mixed ? 'MIVA-SYNTHETIC-LINKED' : 'MIVA-SYNTHETIC-COD';
   const ttn = '20450000000011';
   const registerId = 'c3798eba-1e60-4570-9071-5a1a8956bb84';
@@ -22,7 +25,9 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
   const attemptKey = `actions/checkbox-delivery/${ttn}.json`;
   const nonce = 'validNonce12';
   const order = createOrder({ id, customerName: 'Synthetic customer', phone: '+380671111111',
-    itemsSummary: 'Комплект постільної білизни двоспальний', totalAmount: 1750, prepaymentAmount: mixed ? 200 : 0 },
+    itemsSummary: fittedEuro
+      ? 'комплект постільної білизни, Євро; наволочки (2 шт), 50/70; простирадло на резинці, 165/200/25; 2250 грн'
+      : 'Комплект постільної білизни двоспальний', totalAmount: total, prepaymentAmount: advance },
   createdBeforeCutover ? { now: new Date(Date.now() - 3_600_000).toISOString() } : {});
   const settings = { TELEGRAM_WEBHOOK_SECRET: 'synthetic-secret', TELEGRAM_BOT_TOKEN: 'synthetic-bot',
     TELEGRAM_OPERATOR_CHAT_IDS: '42,99', MIVA_MONOBANK_OPERATOR_CHAT_IDS: '42,99',
@@ -50,7 +55,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     return new Response(null, { status: 200, headers: { etag } });
   };
   const shipment = { orderId: id, recipientName: 'Synthetic Customer', recipientPhone: '380671111111', recipientCityName: 'Test',
-    warehouseNumber: '1', totalAmount: 1750, codAmount: mixed ? 1550 : 1750, weight: 2, seatsAmount: 1, description: 'Synthetic',
+    warehouseNumber: '1', totalAmount: total, codAmount: cod, weight: 2, seatsAmount: 1, description: 'Synthetic',
     dimensions: { length: 44, width: 34, height: 5 }, deliveryPayer: 'Recipient',
     sender: { cityRef: 'city', ref: 'sender', addressRef: 'address', contactRef: 'contact', phone: '380671111111' } };
   if (mixed && !stale) {
@@ -91,7 +96,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     }
     if (url.hostname === 'api.novaposhta.ua') {
       outbound.push('waybill');
-      assert.equal(JSON.parse(options.body).methodProperties.AfterpaymentOnGoodsCost, mixed ? '1550.00' : '1750.00');
+      assert.equal(JSON.parse(options.body).methodProperties.AfterpaymentOnGoodsCost, cod.toFixed(2));
       if (mutateDuringCarrier) put(orderKey, JSON.stringify({ ...order, city: 'ConcurrentEdit' }));
       return Response.json({ success: true, data: [{ IntDocNumber: ttn, Ref: 'synthetic-carrier-ref' }], errors: [], warnings: [] });
     }
@@ -115,7 +120,9 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
         assert.equal(JSON.parse(data.get(attemptKey).text).state, 'advance_reserved');
         const payload = JSON.parse(options.body);
         assert.equal(payload.id, advanceId);
-        assert.equal(payload.goods[0].good.price, 175000);
+        assert.deepEqual(payload.goods.map(({ good, quantity }) => [good.code, good.price, quantity]), fittedEuro
+          ? [['MIVA-BED-EURO', 180000, 1000], ['MIVA-SHEET-FITTED-165X200X25', 45000, 1000]]
+          : [['MIVA-BED-200', 175000, 1000]]);
         assert.equal(payload.payments[0].value, 20000);
         assert.equal(payload.ettn, ttn);
         if (advanceStatus === 'unknown') throw new Error('simulated lost fiscal reply');
@@ -127,8 +134,8 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
         return advanceStatus === 'pending' ? Response.json({}, { status: 429 }) : Response.json(advanceDone);
       }
       if (url.pathname === `/api/v1/prepayment-receipts/${relationId}`) {
-        return Response.json({ relation_id: relationId, pre_payment_status: 'PARTIAL_PAID', total_sum: 175000,
-          paid_sum: 20000, left_to_pay: wrongChain ? 154900 : 155000, receipt_chain: { pre_payment_receipts: [advanceId] } });
+        return Response.json({ relation_id: relationId, pre_payment_status: 'PARTIAL_PAID', total_sum: total * 100,
+          paid_sum: 20000, left_to_pay: (cod - (wrongChain ? 1 : 0)) * 100, receipt_chain: { pre_payment_receipts: [advanceId] } });
       }
       assert.equal(url.pathname, '/api/v1/ettn/prepayment', 'never sell or send a manual receipt');
       assert.equal(method, 'POST');
@@ -139,8 +146,8 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
       assert.equal(payload.receiptRelationId, relationId);
       assert.equal(payload.receipt_body.relationId, relationId);
       assert.equal(payload.receipt_body.payments[0].ettn, ttn);
-      assert.equal(payload.receipt_body.payments[0].value, 155000);
-      return Response.json({ id: projectId, ettnNumber: ttn, receiptRelationId: relationId, totalSum: 155000,
+      assert.equal(payload.receipt_body.payments[0].value, cod * 100);
+      return Response.json({ id: projectId, ettnNumber: ttn, receiptRelationId: relationId, totalSum: cod * 100,
         cashRegister: { id: registerId }, status: 'created' });
     }
     assert.equal(url.pathname, '/api/v1/ettn', 'only a deferred project, never a receipt or SMS endpoint');
@@ -219,6 +226,16 @@ test('same Telegram click attests the card advance, issues it and links the actu
     assert.equal(outbound.filter(path => path === '/api/v1/ettn/prepayment').length, 1);
     assert.match(messages.at(-1).text, /щоб не оформити другий чек/u);
     assert.doesNotMatch(JSON.stringify(messages), /mono_card:|novapay_check:|cb_ettn_status:/u);
+  }
+}));
+
+test('Telegram links a Euro set and a 165x200x25 fitted sheet with a 200 advance and 2050 due', () => checkoutFixture({
+  mode: 'linked', fittedEuro: true, callback: async ({ click, messages, outbound, data, attemptKey }) => {
+    assert.equal((await click('np_create')).statusCode, 200);
+    assert.equal(JSON.parse(data.get(attemptKey).text).state, 'created');
+    assert.match(messages.at(-1).text, /Аванс фіскалізовано.*Проєкт на залишок прив’язано/u);
+    assert.equal(outbound.filter(path => path === '/api/v1/prepayment-receipts').length, 1);
+    assert.equal(outbound.filter(path => path === '/api/v1/ettn/prepayment').length, 1);
   }
 }));
 
