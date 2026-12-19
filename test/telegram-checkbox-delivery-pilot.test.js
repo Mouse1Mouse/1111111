@@ -121,7 +121,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
         const payload = JSON.parse(options.body);
         assert.equal(payload.id, advanceId);
         assert.deepEqual(payload.goods.map(({ good, quantity }) => [good.code, good.price, quantity]), fittedEuro
-          ? [['MIVA-BED-EURO', 180000, 1000], ['MIVA-SHEET-FITTED-165X200X25', 45000, 1000]]
+          ? [['MIVA-BED-EURO', 180000, 1000], ['MIVA-SHEET-FITTED-TIER-450', 45000, 1000]]
           : [['MIVA-BED-200', 175000, 1000]]);
         assert.equal(payload.payments[0].value, 20000);
         assert.equal(payload.ettn, ttn);

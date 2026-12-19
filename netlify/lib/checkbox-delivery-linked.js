@@ -4,6 +4,7 @@ import { exactKopecks } from './exact-kopecks.js';
 import { kyivClock, kyivDay } from './fiscal-shift.js';
 import { claimLinkedShiftOpen } from './nova-poshta-claim.js';
 import { ORDER_STATUSES, markPrepaymentReceived } from './order-core.js';
+import { BASE_FISCAL_CATALOG, matchOrderSummaryToCatalog } from './product-catalog.js';
 import {
   buildCheckboxLinkedDeliveryPlan, createCheckboxAdvanceReceipt, createCheckboxLinkedDeliveryProject,
   ETTN_AMOUNT_MISMATCH_MESSAGE, probeCheckboxAdvanceReceipt, probeCheckboxProjectRecovery, probeCheckboxRecovery,
@@ -141,8 +142,10 @@ export function linkedCheckoutPreview(order, shipment, options = {}) {
   if (shipment?.orderId !== order.id || exactKopecks(shipment.totalAmount) !== sums.totalKopecks ||
       exactKopecks(shipment.codAmount) !== sums.codKopecks || !/^380\d{9}$/u.test(senderPhone)) return null;
   const start = (options.env ?? process.env).MIVA_CHECKBOX_LINKED_START_AT;
+  const catalog = matchOrderSummaryToCatalog(order.itemsSummary, sums.totalKopecks / 100, { mode: BASE_FISCAL_CATALOG });
+  const fiscalItems = catalog.items.map(({ sku, name, quantity, unitPrice }) => ({ sku, name, quantity, unitPrice }));
   return { ...sums, senderPhone, start, orderHash: hash([order.id, order.createdAt, order.phone, order.email,
-    order.itemsSummary, sums, senderPhone, start]) };
+    order.itemsSummary, sums, senderPhone, start]), fiscalItems, fiscalIssue: catalog.issue };
 }
 
 export function acceptLinkedCheckoutAdvance(order, shipment, { operatorAuthorized, ...options } = {}) {
@@ -152,6 +155,7 @@ export function acceptLinkedCheckoutAdvance(order, shipment, { operatorAuthorize
   if (!expected || expected.orderHash !== shown.orderHash || expected.start !== shown.start ||
       expected.prepaymentKopecks !== shown.prepaymentKopecks || expected.codKopecks !== shown.codKopecks ||
       expected.totalKopecks !== shown.totalKopecks || expected.senderPhone !== shown.senderPhone ||
+      expected.fiscalIssue !== shown.fiscalIssue || hash(expected.fiscalItems) !== hash(shown.fiscalItems ?? null) ||
       (order.prepaymentReceivedAmount != null && exactKopecks(order.prepaymentReceivedAmount) !== expected.prepaymentKopecks)) return null;
   // The operator sees and confirms the amount on this same TTN button.
   // This is a manual attestation, not a bank verification or a transaction ID.
@@ -223,25 +227,27 @@ export function holdsLinkedCheckboxReceipt(order) {
     start <= created && created <= time && /^380\d{9}$/u.test(m.senderPhone ?? ''));
 }
 
-function checkoutPlan(order, senderPhone, taxCode) {
+function checkoutPlan(order, senderPhone, taxCode, fiscalItems) {
   if (hasReceiptOrSettlement(order) || order.status !== ORDER_STATUSES.AWAITING_NOVAPAY || !order.prepaymentReceivedAt) return null;
   return buildCheckboxLinkedDeliveryPlan({ order, taxCode, senderPhone,
-    receiptId: checkboxDeliveryAdvanceId(order.ttn), deliveryChannel: 'none' });
+    receiptId: checkboxDeliveryAdvanceId(order.ttn), deliveryChannel: 'none', fiscalItems });
 }
 
 export function planLinkedCheckout({ accepted, order, shipment, waybill }, { env = process.env, now = Date.now() } = {}) {
   const selected = rollout(env, now);
   if (!accepted || !selected || accepted.preview.start !== selected.start) return safe('not_selected');
-  const preview = buildNewCheckboxDeliveryPreview({ previousOrder: accepted.order, order, shipment, waybill });
+  if (accepted.preview.fiscalIssue) return safe('not_eligible');
+  const { fiscalItems } = accepted.preview;
+  const preview = buildNewCheckboxDeliveryPreview({ previousOrder: accepted.order, order, shipment, waybill, fiscalItems });
   if (!preview || preview.blockers.some(blocker => !['prepayment_link_required', 'delivery_contact_missing'].includes(blocker))) {
     return safe('not_eligible');
   }
   const senderPhone = accepted.preview.senderPhone;
-  const plan = checkoutPlan(order, senderPhone, selected.taxCode);
+  const plan = checkoutPlan(order, senderPhone, selected.taxCode, fiscalItems);
   if (!plan) return safe('not_eligible');
   return { kind: 'prepared', intent: { version: 2, state: 'linked_hold', orderId: order.id, ttn: order.ttn,
     preparedAt: preview.preparedAt, start: selected.start, registerRef: selected.registerRef,
-    senderPhone, payloadHash: hash(plan) } };
+    senderPhone, payloadHash: hash(plan), ...(fiscalItems ? { fiscalItems, fiscalSourceHash: hash(order.itemsSummary) } : {}) } };
 }
 
 // The carrier and hold must already be saved. All uncertain fiscal operations
@@ -279,7 +285,8 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent,
     if (!matchesGate()) return null;
     const order = await readOrder(intent.orderId);
     if (!holdsLinkedCheckboxReceipt(order) || hash(order.checkboxDeliveryIntent) !== hash(intent)) return null;
-    const plan = checkoutPlan(order, intent.senderPhone, selected.taxCode);
+    if (intent.fiscalItems !== undefined && intent.fiscalSourceHash !== hash(order.itemsSummary ?? '')) return null;
+    const plan = checkoutPlan(order, intent.senderPhone, selected.taxCode, intent.fiscalItems);
     if (recovery) {
       if (!plan || plan.prepaymentKopecks !== recovery.prepaymentKopecks || plan.codKopecks !== recovery.codKopecks ||
           (!recovery.automatic && ![order.createdAt, order.prepaymentReceivedAt, intent.preparedAt].every(value =>

@@ -24,7 +24,7 @@ function canonicalTime(value) {
  * Never call for imported/manual TTNs, retries, or any reconciliation pass.
  * This is not a provider project; it cannot lead to a fiscal receipt or SMS.
  */
-export function buildNewCheckboxDeliveryPreview({ previousOrder, order, shipment, waybill } = {}) {
+export function buildNewCheckboxDeliveryPreview({ previousOrder, order, shipment, waybill, fiscalItems } = {}) {
   if (!previousOrder || !order || previousOrder.source !== 'instagram' || order.source !== 'instagram' ||
       typeof order.id !== 'string' || !ORDER_ID.test(order.id) || previousOrder.id !== order.id ||
       previousOrder.ttn || previousOrder.checkboxDelivery || previousOrder.checkboxDeliveryPreview ||
@@ -48,7 +48,8 @@ export function buildNewCheckboxDeliveryPreview({ previousOrder, order, shipment
     // Do not infer this from any undocumented order field or payment memo.
     blockers.push('prepayment_link_required');
   }
-  const catalog = matchOrderSummaryToCatalog(order.itemsSummary, totalKopecks / 100);
+  const catalog = fiscalItems === undefined ? matchOrderSummaryToCatalog(order.itemsSummary, totalKopecks / 100)
+    : { status: 'matched', items: fiscalItems };
   if (catalog.status !== 'matched' || !Array.isArray(catalog.items) || !catalog.items.length ||
       catalog.items.some(item => /^MIVA-(?:BED|SHEET-FITTED)-CUSTOM$/u.test(item.sku))) {
     blockers.push('catalog_review');

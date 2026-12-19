@@ -99,7 +99,7 @@ function copyGoods(goods, taxCode, totalKopecks) {
 
 /** Pure construction; caller must freshly verify the IBAN advance before a fiscal action. */
 export function buildCheckboxLinkedDeliveryPlan({
-  order, receiptId, senderPhone, taxCode, deliveryChannel = 'none', verifiedDeliveryContact
+  order, receiptId, senderPhone, taxCode, deliveryChannel = 'none', verifiedDeliveryContact, fiscalItems
 } = {}) {
   const id = uuid(receiptId);
   if (!id || !matches(senderPhone, PHONE) || !validTax(taxCode) || !record(order) ||
@@ -114,8 +114,10 @@ export function buildCheckboxLinkedDeliveryPlan({
   const delivery = explicitDelivery(order, deliveryChannel, verifiedDeliveryContact);
   if (delivery === null) return null;
 
-  const catalog = matchOrderSummaryToCatalog(order.itemsSummary, totalKopecks / 100);
+  const catalog = fiscalItems === undefined ? matchOrderSummaryToCatalog(order.itemsSummary, totalKopecks / 100)
+    : { status: 'matched', items: fiscalItems };
   if (catalog.status !== 'matched' || !Array.isArray(catalog.items)) return null;
+  if (catalog.items.some(item => !record(item))) return null;
   const goods = copyGoods(catalog.items.map(item => ({
     good: { code: item.sku, name: item.name, price: exactKopecks(item.unitPrice), tax: [taxCode] },
     quantity: item.quantity * 1000, is_return: false

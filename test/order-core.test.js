@@ -309,6 +309,23 @@ test('matches a Telegram Euro card and a separately listed fitted sheet without 
   assert.equal(matchOrderSummaryToCatalog(summary.replace('165/200/25', '165/200/25, 2 шт'), 2700).status, 'matched');
 });
 
+test('fiscal base catalog resolves fitted tariffs without turning colors or dimensions into new products', () => {
+  const options = { mode: 'base_v1' };
+  const summary = 'комплект постільної білизни, Євро; наволочки (2 шт), 50/70; простирадло на резинці, 173/211/31';
+  const simplify = result => result.items.map(x => [x.sku, x.name, x.quantity, x.unitPrice]);
+  const flexible = matchOrderSummaryToCatalog(summary, 2250, options);
+  assert.equal(flexible.status, 'matched');
+  assert.deepEqual(simplify(flexible).map(([sku, , quantity, price]) => [sku, quantity, price]), [
+    ['MIVA-BED-EURO', 1, 1800], ['MIVA-SHEET-FITTED-TIER-450', 1, 450]
+  ]);
+  assert.deepEqual(simplify(matchOrderSummaryToCatalog(summary.replace('173/211/31', 'молочне, 165/200/25'), 2250, options)), simplify(flexible));
+  assert.equal(matchOrderSummaryToCatalog(summary, 2050, options).items[1].sku, 'MIVA-SHEET-FITTED-TIER-250');
+  assert.equal(matchOrderSummaryToCatalog(summary, 2250.01, options).issue, 'price');
+  assert.equal(matchOrderSummaryToCatalog(summary.replace('173/211/31', '173/211/31, 1 або 2 шт'), 2250, options).issue, 'quantity');
+  assert.equal(matchOrderSummaryToCatalog(summary.replace('Євро', 'невідомий розмір'), 2250, options).issue, 'product');
+  assert.equal(matchOrderSummaryToCatalog(summary.replace('173/211/31', '173/211/31, ціна 300 грн'), 2250, options).issue, 'price');
+});
+
 test('matches one extra pillowcase without double-counting the standard pillowcases', () => {
   const summary = 'комплект постільної білизни, Євро Двоспальний, «смарагд+бордо»; наволочки (2 шт), 70/70; додаткова наволочка, 50/70, 1 шт';
   const result = matchOrderSummaryToCatalog(summary, 2025);

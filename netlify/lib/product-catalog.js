@@ -1,4 +1,5 @@
 import { cleanText } from './order-core.js';
+import { exactKopecks } from './exact-kopecks.js';
 
 export const PRODUCT_CATALOG_VERSION = '2026-12-19';
 
@@ -64,7 +65,12 @@ export const SOTA_PRODUCT_CATALOG = Object.freeze([
   product('MIVA-SHEET-FLAT-220X240', 'Простирадло — 220×240 см', 750, 'flat_sheet', '220x240')
 ]);
 
-const CATALOG_BY_SKU = new Map(SOTA_PRODUCT_CATALOG.map((item) => [item.sku, item]));
+// Price tiers are catalog articles, not dimensions. Keep legacy SKUs for
+// already signed fiscal plans; never use an arbitrary residual as a price.
+export const BASE_FISCAL_CATALOG = 'base_v1';
+const FITTED_TARIFFS = Object.freeze([250, 450].map(price =>
+  product(`MIVA-SHEET-FITTED-TIER-${price}`, 'Простирадло на резинці', price, 'fitted_sheet_tariff', 'standard')));
+const CATALOG_BY_SKU = new Map([...SOTA_PRODUCT_CATALOG, ...FITTED_TARIFFS].map(item => [item.sku, item]));
 
 function normalize(value) {
   return cleanText(value, 2000)
@@ -166,6 +172,40 @@ function recognizedKinds(text) {
 // leftover amount or use the base set's pillowcase size for the add-on.
 const ADD_ON_MARKER = /(?:^|[\s;,.])додатков(?:а|ої|у|е|ий|і|их|о)(?=\s)|(?:^|[\s;,.])(?:плюс|окремо)(?=\s+(?:наволоч|підковдр|простирад))|\s*\+\s*(?=наволоч|підковдр|простирад)/gu;
 const ADD_ON_QUANTITY = /(?:^|[^\d.-])(\d+)\s*(?:шт|од)(?=[\s.,;)]|$)/gu;
+const UNCERTAIN_QUANTITY = /[-\d][.,]\d+\s*(?:шт|од)|(?:^|[\s(])[-−]\d+\s*(?:шт|од)|\d+\s*(?:або|[-–])\s*\d+\s*(?:шт|од)|(?:^|[\s(])(?:0|[1-9]\d{2,})\s*(?:шт|од)/u;
+
+function fittedTariffOptions(part) {
+  const kinds = recognizedKinds(part);
+  if (!kinds.fittedSheet || kinds.bedSet || kinds.duvet || kinds.pillowcase || kinds.flatSheet) return null;
+  const counts = [...part.matchAll(ADD_ON_QUANTITY)].map(m => Number(m[1]));
+  if (UNCERTAIN_QUANTITY.test(part) ||
+      counts.length > 1 || counts.some(q => q < 1 || q > 99)) return { issue: 'quantity' };
+  const prices = [...part.matchAll(/(?:ціна|доплата|по)\s*[:=+\-]?\s*(\d+(?:[.,]\d{1,2})?)\s*(?:грн|₴)/gu)]
+    .map(m => exactKopecks(m[1].replace(',', '.')));
+  const tiers = prices.length ? FITTED_TARIFFS.filter(t => prices.every(p => p === t.price * 100)) : FITTED_TARIFFS;
+  return tiers.length ? { lines: tiers.map(item => fiscalLine(item, counts[0] ?? 1)) } : { issue: 'price' };
+}
+
+function resolveTariffLines(fixed, groups, totalAmount) {
+  const total = exactKopecks(totalAmount);
+  const fixedTotal = fixed.reduce((sum, item) => sum + exactKopecks(item.totalAmount), 0);
+  if (total === null || total <= 0 || !Number.isSafeInteger(fixedTotal) || fixed.length + groups.length > 10) return null;
+  let solution = null;
+  let ambiguous = false;
+  function visit(index, rest, lines) {
+    if (ambiguous || rest < 0) return;
+    if (index === groups.length) {
+      if (rest === 0) {
+        if (solution) ambiguous = true;
+        else solution = [...fixed, ...lines];
+      }
+      return;
+    }
+    for (const option of groups[index]) visit(index + 1, rest - exactKopecks(option.totalAmount), [...lines, option]);
+  }
+  visit(0, total - fixedTotal, []);
+  return ambiguous ? null : solution;
+}
 
 function findExplicitAddOn(part) {
   const kinds = recognizedKinds(part);
@@ -201,7 +241,8 @@ export function getCatalogProduct(sku) {
   return CATALOG_BY_SKU.get(cleanText(sku, 80)) || null;
 }
 
-export function matchOrderSummaryToCatalog(itemsSummary, totalAmount) {
+export function matchOrderSummaryToCatalog(itemsSummary, totalAmount, { mode } = {}) {
+  const useBaseGoods = mode === BASE_FISCAL_CATALOG;
   const source = cleanText(itemsSummary, 1200);
   const text = normalize(source);
   const [unmarkedBase, ...explicitExtras] = text.split(ADD_ON_MARKER);
@@ -217,19 +258,33 @@ export function matchOrderSummaryToCatalog(itemsSummary, totalAmount) {
   const hasBase = Object.values(kinds).some(Boolean);
   const base = hasBase ? baseText : text;
   const baseKinds = hasBase ? kinds : recognizedKinds(text);
-  const extraLines = hasBase ? extras.map(findExplicitAddOn) : [];
+  const tariffGroups = [];
+  let tariffIssue = useBaseGoods && UNCERTAIN_QUANTITY.test(text) ? 'quantity' : null;
+  const extraLines = hasBase ? extras.flatMap(part => {
+    const tariff = useBaseGoods && fittedTariffOptions(part);
+    if (!tariff) return [findExplicitAddOn(part)];
+    if (tariff.issue) tariffIssue ??= tariff.issue;
+    else tariffGroups.push(tariff.lines);
+    return [];
+  }) : [];
   const unresolvedExtra = extraLines.some(line => !line);
   const matches = [];
   const warnings = [];
 
   let fittedSheet = null;
   if (baseKinds.fittedSheet) {
-    fittedSheet = findSizedProduct(base, 'fitted_sheet') ||
-      CATALOG_BY_SKU.get('MIVA-SHEET-FITTED-CUSTOM');
+    if (useBaseGoods) {
+      const sheetPart = baseKinds.bedSet ? base.match(/простирадло\s+на\s+(?:резинці|гумці)[^;]*/u)?.[0] : base;
+      const tariff = sheetPart && fittedTariffOptions(sheetPart);
+      if (!tariff || tariff.issue) tariffIssue ??= tariff?.issue ?? 'product';
+      else tariffGroups.unshift(tariff.lines);
+    } else {
+      fittedSheet = findSizedProduct(base, 'fitted_sheet') || CATALOG_BY_SKU.get('MIVA-SHEET-FITTED-CUSTOM');
+    }
   }
 
   if (baseKinds.bedSet) {
-    const bedSet = findBedSet(base, totalAmount, Boolean(fittedSheet) || extraLines.length > 0);
+    const bedSet = findBedSet(base, totalAmount, useBaseGoods || baseKinds.fittedSheet || extras.length > 0);
     if (bedSet) matches.push(fiscalLine(bedSet, explicitQuantity(base, 'комплект')));
   }
 
@@ -237,7 +292,7 @@ export function matchOrderSummaryToCatalog(itemsSummary, totalAmount) {
     matches.push(fiscalLine(fittedSheet, explicitQuantity(base, '(?:резин|гумц|простирад)')));
   }
 
-  if (!baseKinds.bedSet && !fittedSheet) {
+  if (!baseKinds.bedSet && !baseKinds.fittedSheet) {
     if (baseKinds.duvet) {
       const item = findSizedProduct(base, 'duvet');
       if (item) matches.push(fiscalLine(item, explicitQuantity(base, '(?:підковдр|пододеяльник)')));
@@ -252,6 +307,14 @@ export function matchOrderSummaryToCatalog(itemsSummary, totalAmount) {
   }
 
   const total = Math.round(Number(totalAmount) * 100) / 100;
+  if (useBaseGoods) {
+    const fixed = [...matches, ...extraLines.filter(Boolean)];
+    const unrecognized = unresolvedExtra || (baseKinds.bedSet && !matches.some(i => i.sku.startsWith('MIVA-BED-'))) ||
+      fixed.some(i => CATALOG_BY_SKU.get(i.sku)?.size === 'custom') || (!fixed.length && !tariffGroups.length && !tariffIssue);
+    const items = !unrecognized && !tariffIssue ? resolveTariffLines(fixed, tariffGroups, totalAmount) : null;
+    return { catalogVersion: BASE_FISCAL_CATALOG, status: items ? 'matched' : 'needs_review', items: items ?? [],
+      issue: items ? null : tariffIssue ?? (unrecognized ? 'product' : 'price'), warnings: [] };
+  }
   if (!matches.length || (baseKinds.bedSet && !matches.some(item => item.sku.startsWith('MIVA-BED-')))) {
     const fallback = CATALOG_BY_SKU.get('MIVA-BED-CUSTOM');
     warnings.push('Товар не вдалося однозначно зіставити з каталогом СОТА — потрібна перевірка менеджера.');

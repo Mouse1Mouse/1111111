@@ -867,6 +867,12 @@ async function promptForSettlementChoice(
   return true;
 }
 
+const LINKED_ITEM_QUESTIONS = {
+  product: 'Уточніть назву товару в картці — бот не зміг визначити позицію для чека.',
+  quantity: 'Уточніть кількість у картці — запишіть, скільки штук кожної позиції.',
+  price: 'Уточніть ціну в картці — бот не зміг однозначно звірити ціни позицій із загальною сумою.'
+};
+
 function shipmentPreviewHtml(shipment) {
   const weight = shipment.weight ? `${Number(shipment.weight).toFixed(1)} кг` : 'потрібно обрати';
   const dimensions = shipment.dimensions || {};
@@ -884,7 +890,9 @@ function shipmentPreviewHtml(shipment) {
     `💵 Післяплата NovaPay: <b>${money(shipment.codAmount)}</b>`,
     ...(shipment.linkedCheckout ? [
       `🧾 Уже отриманий аванс: <b>${money(shipment.linkedCheckout.prepaymentKopecks / 100)}</b>`,
-      linkedAdvancePaused()
+      LINKED_ITEM_QUESTIONS[shipment.linkedCheckout.fiscalIssue]
+        ? `⚠️ ${LINKED_ITEM_QUESTIONS[shipment.linkedCheckout.fiscalIssue]} Можна створити лише ТТН; чек і проєкт створено не буде.`
+        : linkedAdvancePaused()
         ? '«Створити ТТН» підтверджує, що аванс отримано. Автоматичний чек і проєкт на залишок вимкнені; їх потрібно опрацювати вручну.'
         : '«Створити ТТН» підтверджує, що аванс уже отримано й чек на нього ще не пробивали. Бот оформить чек і підготує проєкт на залишок.'
     ] : []),
@@ -924,7 +932,11 @@ function shipmentPreviewKeyboard(shipment) {
   }]);
   if (shipment.weight) {
     const confirmation = shipment.linkedCheckout?.nonce ? `${shipment.linkedCheckout.nonce}:` : '';
-    rows.push([{ text: '✅ Підтвердити й створити ТТН', callback_data: `np_create:${confirmation}${shipment.orderId}` }]);
+    if (shipment.linkedCheckout?.fiscalIssue) {
+      rows.push([{ text: '✏️ Уточнити товар у картці', callback_data: `order_edit:${shipment.orderId}` }]);
+    }
+    rows.push([{ text: shipment.linkedCheckout?.fiscalIssue ? '🚚 Створити лише ТТН' : '✅ Підтвердити й створити ТТН',
+      callback_data: `np_create:${confirmation}${shipment.orderId}` }]);
   }
   rows.push([{ text: '📤 Змінити відділення відправки', callback_data: `np_sender:${shipment.orderId}` }]);
   rows.push([{ text: '❌ Скасувати', callback_data: `np_cancel:${shipment.orderId}` }]);
@@ -2630,7 +2642,8 @@ async function handleCallback(bot, callback, lambdaEvent) {
         }
         checkoutEtag = fresh.etag;
         shippingOrder = checkout.order;
-        const readiness = await checkLinkedCheckoutBeforeWaybill(checkout);
+        const readiness = checkout.preview.fiscalIssue ? { kind: 'register_ready' }
+          : await checkLinkedCheckoutBeforeWaybill(checkout);
         linkedFiscalPaused = readiness.kind === 'advance_paused';
         if (readiness.kind !== 'register_ready' && !linkedFiscalPaused) {
           try { await releaseAction('create-ttn', id); } catch {}
