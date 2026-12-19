@@ -35,17 +35,10 @@
         <p class="text-xl text-graphite mb-6" id="success-message">Ваше замовлення успішно прийнято і передано в обробку.</p>
       </div>
 
-      <!-- Payment Success Section (shown for MonoPay) -->
-      <div id="payment-success" class="bg-gradient-to-br from-green-50 to-green-100 rounded-xl p-8 mb-8 hidden">
-        <div class="flex items-center justify-center mb-4">
-          <div class="w-16 h-16 bg-green-500 rounded-full flex items-center justify-center">
-            <svg class="w-8 h-8 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
-            </svg>
-          </div>
-        </div>
-        <h2 class="text-2xl font-semibold text-green-700 mb-4">Оплата успішна!</h2>
-        <p class="text-green-600 mb-4">Ваше замовлення оплачено через Monobank</p>
+      <!-- Returning from the bank is not a payment confirmation. -->
+      <div id="payment-success" class="bg-blue-50 rounded-xl p-8 mb-8 hidden">
+        <h2 class="text-2xl font-semibold text-graphite mb-4">Повернення з Monobank</h2>
+        <p class="text-graphite mb-4">Перевірте статус платежу в застосунку банку. Якщо кошти списано, не сплачуйте повторно. Якщо є питання, зв’яжіться з менеджером.</p>
         <p class="text-sm text-green-600" id="order-id"></p>
       </div>
 
@@ -56,7 +49,7 @@
         <!-- Monobank Online Payment Option -->
         <div class="mb-4">
           <button 
-            onclick="payMonobank()" 
+            onclick="payMonobank(this)"
             class="w-full p-4 bg-gradient-to-r from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white rounded-lg transition-all duration-300 shadow-lg hover:shadow-xl transform hover:-translate-y-1"
           >
             <div class="flex items-center justify-center">
@@ -161,11 +154,7 @@
       const orderId = urlParams.get('orderId');
       const totalSum = urlParams.get('total') || localStorage.getItem('totalSum') || '0';
 
-      console.log('Page loaded with params:', { paymentMethod, orderId, totalSum });
-
-      // Check if this is a return from successful payment
       if (paymentMethod === 'monopay') {
-        // Show Monobank success message
         document.getElementById('payment-success').classList.remove('hidden');
         document.getElementById('payment-options').classList.add('hidden');
         document.getElementById('bank-transfer').classList.add('hidden');
@@ -194,14 +183,9 @@
       }
 
       // Monobank payment function using official API
-      async function payMonobank() {
-        // Prevent form submission if this is called from a form
-        if (event && event.preventDefault) {
-          event.preventDefault();
-        }
-        
-        console.log('payMonobank called with totalSum:', totalSum);
-        
+      async function payMonobank(button) {
+        if (button.disabled) return;
+        const originalText = button.innerHTML;
         if (!totalSum || totalSum === '0') {
           alert('Помилка: сума замовлення не визначена');
           return;
@@ -214,24 +198,19 @@
         try {
           // Get customer data from localStorage if available
           const orderData = JSON.parse(localStorage.getItem('orderData') || '{}');
-          const newOrderId = orderData.orderId || `MIVA-${Date.now()}-${crypto.randomUUID().replaceAll('-', '').slice(0, 10)}`;
-          
+          if (!orderData.orderId || (orderId && orderId !== orderData.orderId) ||
+              Number(orderData.totalSum) !== Number(totalSum)) {
+            alert('Дані замовлення не збігаються. Відкрийте сторінку останнього замовлення або зв’яжіться з менеджером.');
+            return;
+          }
+          const newOrderId = orderData.orderId;
           // Validate and sanitize email
           const safeEmail = isValidEmail(orderData.contact) ? orderData.contact : "";
           
-          console.log('Creating Monobank invoice with:', {
-            amount: totalSum,
-            orderId: newOrderId,
-            customerName: orderData.fullName,
-            customerEmail: safeEmail
-          });
-
           // Збираємо детальну інформацію про замовлення з localStorage
           const detailedOrderSummary = orderData.orderSummary || 'Деталі замовлення недоступні';
 
           // Show loading state
-          const button = event && event.target ? event.target.closest('button') : document.querySelector('button[onclick="payMonobank()"]');
-          const originalText = button ? button.innerHTML : '';
           button.innerHTML = `
             <div class="flex items-center justify-center">
               <svg class="animate-spin -ml-1 mr-3 h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
@@ -274,12 +253,7 @@
           }
 
           const data = await response.json();
-          console.log('📋 Дані інвойсу:', data);
-
           if (data.success && data.invoiceUrl) {
-            console.log('✅ Інвойс створено успішно');
-            console.log('🔗 URL для оплати:', data.invoiceUrl);
-            
             // Використовуємо window.location.href для кращої сумісності з мобільними пристроями
             console.log('🚀 Перенаправляємо на сторінку оплати...');
             
@@ -294,15 +268,8 @@
           }
 
         } catch (error) {
-          console.error('❌ Помилка оплати:', error);
-          
-          // Restore button state
-          const button = event && event.target ? event.target.closest('button') : document.querySelector('button[onclick="payMonobank()"]');
-          if (button) {
-            button.innerHTML = originalText || button.innerHTML;
-            button.disabled = false;
-          }
-          
+          button.innerHTML = originalText;
+          button.disabled = false;
           // Show user-friendly error message
           let errorMessage = 'Невірний email або помилка оплати. ';
           
@@ -315,7 +282,7 @@
           } else if (error.message.includes('400')) {
             errorMessage += 'Некоректні дані замовлення.';
           } else {
-            errorMessage += error.message;
+            errorMessage += 'Зв’яжіться з менеджером для перевірки.';
           }
           
           errorMessage += ' Будь ласка, спробуйте ще раз або оберіть банківський переказ.';

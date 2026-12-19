@@ -114,25 +114,21 @@ export const handler = async (event) => {
     const order = JSON.parse(event.body || '{}');
     const message = buildMessage(order);
 
-    const results = await Promise.all(chatIds.map(async (chatId) => {
+    const results = await Promise.allSettled([...new Set(chatIds)].map(async (chatId) => {
       const telegramResponse = await fetch(
         `https://api.telegram.org/bot${botToken}/sendMessage`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ chat_id: chatId, text: message, parse_mode: 'HTML' })
+          body: JSON.stringify({ chat_id: chatId, text: message, parse_mode: 'HTML' }),
+          signal: AbortSignal.timeout(7000)
         }
       );
 
-      if (!telegramResponse.ok) {
-        const errorBody = await telegramResponse.json().catch(() => ({}));
-        return { success: false, status: telegramResponse.status, error: errorBody.description };
-      }
-
-      return { success: true };
+      return telegramResponse.ok && (await telegramResponse.json()).ok === true;
     }));
 
-    const sent = results.filter((item) => item.success).length;
+    const sent = results.filter(item => item.status === 'fulfilled' && item.value).length;
     const failed = results.length - sent;
 
     if (sent === 0) {
@@ -140,9 +136,10 @@ export const handler = async (event) => {
       return response(event, 502, { error: 'Telegram delivery failed', sent, failed });
     }
 
+    if (failed) console.warn('Telegram delivery incomplete', { sent, failed });
     return response(event, 200, { success: true, sent, failed });
-  } catch (error) {
-    console.error('Telegram notification failed:', error.message);
+  } catch {
+    console.error('Invalid Telegram order data');
     return response(event, 400, { error: 'Invalid order data' });
   }
 };

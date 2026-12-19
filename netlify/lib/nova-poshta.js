@@ -111,6 +111,7 @@ async function novaPoshtaCallWithRetry(modelName, calledMethod, methodProperties
     }
     const data = await result.json().catch(() => ({}));
     if (result.ok && data?.success === true) {
+      if (isDirectoryLookup && !Array.isArray(data.data)) throw new Error('nova_poshta_directory_unavailable');
       return { data: Array.isArray(data.data) ? data.data : [], warnings: data.warnings || [] };
     }
     // Neither an HTTP error nor a provider validation/rate-limit response is
@@ -199,7 +200,9 @@ export function recipientCityName(value) {
   return cleanText(value, 120)
     .split(',')[0]
     .replace(/^(?:(?:місто|село|селище)\s+|смт(?:\.\s*|\s+)|[мс](?:\.\s*|\s+))/iu, '')
-    .trim();
+    .trim()
+    .replace(/^одесса$/iu, 'Одеса')
+    .replace(/^киев$/iu, 'Київ');
 }
 
 function requestedWarehouseNumber(value) {
@@ -230,6 +233,14 @@ export async function searchNovaPoshtaSettlements(cityValue, options = {}) {
     .filter((item) => item?.DeliveryCity && (item?.Present || item?.MainDescription));
   const response = await novaPoshtaCall('AddressGeneral', 'searchSettlements', methodProperties, options);
   const authenticatedResults = addresses(response);
+  if (options.matchRecipientBranch && (response.warnings.length ||
+      response.data.some(group => Number(group?.TotalCount) > (group?.Addresses?.length ?? 0)) ||
+      response.data.some(group => group?.Addresses?.some(row => !row?.Ref || !row.DeliveryCity || !row.MainDescription)))) {
+    // Excluded or truncated rows may hide another place with this name.
+    for (const item of authenticatedResults) {
+      Object.defineProperty(item, FALLBACK_SELECTION_REQUIRED, { value: true });
+    }
+  }
   const exactName = city.toLocaleLowerCase('uk-UA');
   const hasExactName = (items) => items.some((item) =>
     cleanText(item.MainDescription, 120).toLocaleLowerCase('uk-UA') === exactName
@@ -323,9 +334,9 @@ function normalizedSettlementText(value) {
 }
 
 function settlementContextTokens(cityValue) {
-  const city = recipientCityName(cityValue);
-  return normalizedSettlementText(cityValue)
-    .replace(normalizedSettlementText(city), '')
+  // Name aliases are normalized separately. Only the text after the
+  // settlement is district/region context, not the original spelling.
+  return normalizedSettlementText(cleanText(cityValue, 120).split(',').slice(1).join(' '))
     .split(' ')
     .filter((token) => token.length >= 3 && ![
       'місто', 'село', 'селище', 'область', 'обл', 'район', 'рн'
@@ -363,7 +374,36 @@ function settlementChoice(item) {
   };
 }
 
+// Only the recipient preview may use a branch as a tie-breaker. Never infer
+// a missing settlement from a partial list, an API failure or a shared CityRef.
+async function uniqueRecipientBranch(exact, number, options) {
+  if (!number || number === '0' || exact.length < 2 || exact.length > 4 ||
+      exact.some(item => !item.Ref || item[FALLBACK_SELECTION_REQUIRED])) return null;
+  const checks = { ...options, directoryDeadlineAt: Math.min(options.directoryDeadlineAt, Date.now() + 5500) };
+  let winner;
+  for (const item of exact) {
+    let response;
+    try {
+      response = await novaPoshtaCall('AddressGeneral', 'getWarehouses', {
+        SettlementRef: item.Ref, WarehouseId: number, Page: '1', Limit: '50', Language: 'UA'
+      }, checks);
+    } catch { return null; }
+    if (response.warnings.length) return null;
+    if (!response.data.length) continue;
+    const [branch] = response.data;
+    if (winner || response.data.length !== 1 || !branch?.Ref || branch.SettlementRef !== item.Ref ||
+        String(Number(branch.Number)) !== number || branch.WarehouseStatus !== 'Working' ||
+        String(branch.DenyToSelect) === '1') return null;
+    winner = { settlement: item, branch };
+  }
+  return winner;
+}
+
 export async function resolveNovaPoshtaSettlement(cityValue, options = {}) {
+  return (await resolveDestination(cityValue, options)).settlement;
+}
+
+async function resolveDestination(cityValue, options, recipientNumber) {
   options = withDirectoryDeadline(options);
   const city = recipientCityName(cityValue).toLocaleLowerCase('uk-UA');
   const settlements = await searchNovaPoshtaSettlements(cityValue, options);
@@ -375,7 +415,7 @@ export async function resolveNovaPoshtaSettlement(cityValue, options = {}) {
     const matches = settlementMatches.length
       ? settlementMatches
       : settlements.filter((item) => item.DeliveryCity === configuredRef);
-    if (matches.length === 1) return matches[0];
+    if (matches.length === 1) return { settlement: matches[0] };
     if (matches.length > 1) {
       const error = new Error('nova_poshta_city_ambiguous');
       error.settlements = matches.slice(0, 10).map(settlementChoice);
@@ -395,10 +435,15 @@ export async function resolveNovaPoshtaSettlement(cityValue, options = {}) {
     exact.length === 1 && settlementContextScore(exact[0], cityValue) === contextTokens.length
   );
   if (exact.length === 1 && !exact[0][FALLBACK_SELECTION_REQUIRED] && contextMatches &&
-      (!requestedType || !resultType || requestedType === resultType)) return exact[0];
+      (!requestedType || !resultType || requestedType === resultType)) return { settlement: exact[0] };
 
-  // A partial/incorrect name or duplicate exact names require a human choice,
-  // even when a district or settlement type seems to identify one result.
+  if (recipientNumber && settlements.length < 20) {
+    const found = await uniqueRecipientBranch(exact, recipientNumber, options);
+    if (found && (!requestedType || settlementTypePrefix(found.settlement.Present) === requestedType) &&
+        settlementContextScore(found.settlement, cityValue) === contextTokens.length) return found;
+  }
+
+  // A district or settlement type alone is not proof of the destination.
   const ranked = candidates
     .map((item) => ({
       item,
@@ -433,7 +478,8 @@ export async function listNovaPoshtaWarehouses(cityValue, options = {}) {
     Limit: '500',
     Language: 'UA'
   }, options);
-  return response.data.filter((warehouse) => warehouse?.Ref && warehouse.DenyToSelect !== '1');
+  return response.data.filter(warehouse => warehouse?.Ref && String(warehouse.DenyToSelect) !== '1' &&
+    (!warehouse.SettlementRef || !settlement.Ref || warehouse.SettlementRef === settlement.Ref));
 }
 
 export function parseSenderWarehouseSelection(value) {
@@ -517,8 +563,10 @@ export async function resolveNovaPoshtaWarehouse(cityValue, queryValue, options 
   const requestedCity = recipientCityName(cityValue);
   const query = cleanText(queryValue, 180);
   if (!requestedCity || !query) throw new Error('nova_poshta_destination_missing');
-  const settlement = await resolveNovaPoshtaSettlement(cityValue, options);
   const number = requestedWarehouseNumber(query);
+  const { settlement, branch } = await resolveDestination(cityValue, options,
+    options.matchRecipientBranch ? number : undefined);
+  if (branch) return branch;
   const baseProperties = {
     ...warehouseLocationProperties(settlement),
     Page: '1',
@@ -531,19 +579,23 @@ export async function resolveNovaPoshtaWarehouse(cityValue, queryValue, options 
       ...baseProperties,
       WarehouseId: number
     }, options);
-    const exactCandidates = rankedWarehouses(exactResponse.data, query, number)
-      .filter(({ warehouse }) => String(Number(warehouse.Number)) === number);
-    const exact = exactCandidates[0]?.warehouse;
+    const numbered = (items) => {
+      const matches = items.filter(w => w?.Ref && String(w.DenyToSelect) !== '1' &&
+        (!w.SettlementRef || !settlement.Ref || w.SettlementRef === settlement.Ref) &&
+        String(Number(w.Number)) === number);
+      if (matches.length > 1) throw new Error('nova_poshta_warehouse_ambiguous');
+      return matches[0];
+    };
+    const exact = numbered(exactResponse.data);
     if (exact) return exact;
 
     const numberSearchResponse = await novaPoshtaCall('AddressGeneral', 'getWarehouses', {
       ...baseProperties,
       FindByString: number
     }, options);
-    const numberCandidates = rankedWarehouses(numberSearchResponse.data, query, number)
-      .filter(({ warehouse }) => String(Number(warehouse.Number)) === number);
-    const numberMatch = numberCandidates[0]?.warehouse;
+    const numberMatch = numbered(numberSearchResponse.data);
     if (numberMatch) return numberMatch;
+    throw new Error('nova_poshta_warehouse_not_found');
   }
 
   const response = await novaPoshtaCall('AddressGeneral', 'getWarehouses', {
@@ -561,6 +613,7 @@ export async function resolveNovaPoshtaWarehouse(cityValue, queryValue, options 
 async function resolveRecipientWarehouse(order, options = {}) {
   return resolveNovaPoshtaWarehouse(order.city, order.branch, {
     ...options,
+    matchRecipientBranch: true,
     settlementRef: options.recipientSettlementRef
   });
 }

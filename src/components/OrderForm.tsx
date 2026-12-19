@@ -1,20 +1,27 @@
 // src/components/OrderForm.tsx
 import React, { useEffect, useState, useRef } from "react";
 import { useCart } from "../context/CartContext";
+import { submitOrder } from "../submitOrder";
 
 interface OrderFormProps {
   onBack: () => void;
 }
 
-// Helper function to encode form data for Netlify
-function encode(data: Record<string, string>) {
-  return Object.keys(data)
-    .map(key => encodeURIComponent(key) + "=" + encodeURIComponent(data[key]))
-    .join("&");
+const directoryUrl = "/.netlify/functions/nova-poshta-directory";
+type Location = { Ref: string; Description: string };
+
+async function directory(body: Record<string, string>, signal: AbortSignal): Promise<Location[]> {
+  const response = await fetch(directoryUrl, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body), signal
+  });
+  const result = await response.json();
+  if (!response.ok || !result.ok || !Array.isArray(result.data)) throw new Error(result.reason || "directory_error");
+  return result.data;
 }
 
 function createOrderId() {
-  const randomPart = crypto.randomUUID().replaceAll('-', '').slice(0, 10);
+  const randomPart = crypto.randomUUID().replace(/-/g, '').slice(0, 10);
   return `MIVA-${Date.now()}-${randomPart}`;
 }
 
@@ -31,22 +38,21 @@ export default function OrderForm({ onBack }: OrderFormProps) {
 
   // Nova Poshta integration with debounce
   const [cityQuery, setCityQuery] = useState("");
-  const [filteredCities, setFilteredCities] = useState<{ Ref: string; Description: string }[]>([]);
+  const [filteredCities, setFilteredCities] = useState<Location[]>([]);
   const [selectedCityRef, setSelectedCityRef] = useState("");
   const [selectedCityName, setSelectedCityName] = useState("");
   const [isLoadingCities, setIsLoadingCities] = useState(false);
 
-  const [branches, setBranches] = useState<{ Ref: string; Description: string }[]>([]);
+  const [branches, setBranches] = useState<Location[]>([]);
   const [selectedBranchRef, setSelectedBranchRef] = useState("");
   const [selectedBranchName, setSelectedBranchName] = useState("");
   const [isLoadingBranches, setIsLoadingBranches] = useState(false);
   const [deliveryLookupError, setDeliveryLookupError] = useState("");
 
-  // Debounce refs
-  const cityDebounceRef = useRef<NodeJS.Timeout>();
-  const branchDebounceRef = useRef<NodeJS.Timeout>();
-
-  const NOVA_POSHTA_DIRECTORY_ENDPOINT = "/.netlify/functions/nova-poshta-directory";
+  const submitting = useRef(false);
+  const [submitError, setSubmitError] = useState("");
+  const [branchHint, setBranchHint] = useState("");
+  const [extraBranch, setExtraBranch] = useState<Location | null>(null);
 
   // Build order summary text
   useEffect(() => {
@@ -67,127 +73,91 @@ export default function OrderForm({ onBack }: OrderFormProps) {
     0
   );
 
-  // Debounced city search function
-  const searchCities = async (query: string) => {
-    if (!query.trim() || query.length < 2) {
-      setFilteredCities([]);
-      setDeliveryLookupError("");
-      return;
-    }
-
-    setIsLoadingCities(true);
-    setDeliveryLookupError("");
-
-    try {
-      const response = await fetch(NOVA_POSHTA_DIRECTORY_ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "cities",
-          query: query.trim()
-        }),
-      });
-      const data = await response.json();
-      if (response.ok && data.ok) {
-        setFilteredCities(data.data || []);
-      } else {
-        throw new Error("Nova Poshta directory request failed");
-      }
-    } catch (error) {
-      console.error("Помилка при пошуку міст:", error);
-      setFilteredCities([]);
-      setDeliveryLookupError("Не вдалося завантажити міста. Спробуйте ще раз.");
-    } finally {
-      setIsLoadingCities(false);
-    }
-  };
-
-  // Handle city input with debounce
-  const handleCityInput = (value: string) => {
-    setCityQuery(value);
-    
-    // Clear previous timeout
-    if (cityDebounceRef.current) {
-      clearTimeout(cityDebounceRef.current);
-    }
-
-    // Reset city selection if input doesn't match
-    if (selectedCityName && value !== selectedCityName) {
-      setSelectedCityRef("");
-      setSelectedCityName("");
-      setSelectedBranchRef("");
-      setSelectedBranchName("");
-      setBranches([]);
-    }
-
-    // Set new timeout for search
-    cityDebounceRef.current = setTimeout(() => {
-      searchCities(value);
-    }, 400); // 400ms debounce
-  };
-
-  // Fetch branches when selectedCityRef changes
+  // A slow response for a previous city must never overwrite the new choice.
   useEffect(() => {
-    async function fetchBranches() {
-      if (!selectedCityRef) {
-        setBranches([]);
-        return;
-      }
-
-      setIsLoadingBranches(true);
-      setDeliveryLookupError("");
-
+    const query = cityQuery.trim();
+    if (selectedCityRef || query.length < 2) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = window.setTimeout(async () => {
+      setIsLoadingCities(true);
       try {
-        const response = await fetch(NOVA_POSHTA_DIRECTORY_ENDPOINT, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action: "warehouses",
-            cityName: selectedCityName,
-            cityRef: selectedCityRef
-          }),
-        });
-        const data = await response.json();
-        if (response.ok && data.ok) {
-          setBranches(data.data || []);
-        } else {
-          throw new Error("Nova Poshta directory request failed");
-        }
-      } catch (error) {
-        console.error("Помилка при завантаженні відділень:", error);
-        setBranches([]);
-        setDeliveryLookupError("Не вдалося завантажити відділення. Спробуйте ще раз.");
+        const cities = await directory({ action: "cities", query }, signal);
+        if (signal.aborted) return;
+        setFilteredCities(cities);
+        if (!cities.length) setDeliveryLookupError("Нічого не знайдено. Перевірте назву міста або села.");
+      } catch {
+        if (!signal.aborted) setDeliveryLookupError("Не вдалося завантажити міста. Спробуйте ще раз.");
       } finally {
-        setIsLoadingBranches(false);
+        if (!signal.aborted) setIsLoadingCities(false);
       }
-    }
-    fetchBranches();
+    }, 350);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [cityQuery, selectedCityRef]);
+
+  const handleCityInput = (value: string) => {
+    const matches = filteredCities.filter(c => c.Description.toLowerCase() === value.trim().toLowerCase());
+    const city = matches.length === 1 ? matches[0] : null;
+    setCityQuery(city?.Description ?? value);
+    setSelectedCityRef(city?.Ref ?? "");
+    setSelectedCityName(city?.Description ?? "");
+    setFilteredCities([]);
+    setDeliveryLookupError("");
+    setIsLoadingCities(false);
+    setIsLoadingBranches(Boolean(city));
+    setBranches([]);
+    setSelectedBranchRef("");
+    setSelectedBranchName("");
+    setExtraBranch(null);
+    setBranchHint("");
+  };
+
+  useEffect(() => {
+    if (!selectedCityRef) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    directory({ action: "warehouses", cityName: selectedCityName, cityRef: selectedCityRef }, signal)
+      .then(items => {
+        if (signal.aborted) return;
+        setBranches(items);
+        if (!items.length) setDeliveryLookupError("Список порожній. Введіть номер відділення або поштомата.");
+      })
+      .catch(() => {
+        if (!signal.aborted) setDeliveryLookupError("Список не завантажився. Введіть номер відділення або поштомата.");
+      })
+      .finally(() => { if (!signal.aborted) setIsLoadingBranches(false); });
+    return () => controller.abort();
   }, [selectedCityRef, selectedCityName]);
 
-  // Handle city selection from datalist
-  const onCitySelect = (name: string) => {
-    const match = filteredCities.find(
-      (c) => c.Description.toLowerCase() === name.trim().toLowerCase()
-    );
-    if (match) {
-      setSelectedCityRef(match.Ref);
-      setSelectedCityName(match.Description);
-      setCityQuery(match.Description); // Sync the input value
-      setSelectedBranchRef("");
-      setSelectedBranchName("");
-      setFilteredCities([]); // Clear suggestions after selection
-    }
-  };
+  // Large cities have more lockers than fit on the first directory page.
+  useEffect(() => {
+    const query = selectedBranchName.trim();
+    if (!selectedCityRef || selectedBranchRef || !/^(?:(?:відділення|поштомат|нп)\s*)?[№#]?\s*\d{1,6}$/iu.test(query)) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = window.setTimeout(async () => {
+      try {
+        const [item] = await directory({ action: "warehouse", cityName: selectedCityName, cityRef: selectedCityRef, query }, signal);
+        if (signal.aborted) return;
+        if (!item) throw new Error("nova_poshta_warehouse_not_found");
+        setExtraBranch(item);
+        setBranchHint("");
+        setDeliveryLookupError("");
+      } catch (error) {
+        if (!signal.aborted) setBranchHint(error instanceof Error && error.message === "nova_poshta_warehouse_not_found"
+          ? "За цим номером нічого не знайдено. Перевірте номер і місто."
+          : "Не вдалося перевірити номер. Виберіть адресу зі списку або повторіть пошук.");
+      }
+    }, 450);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [selectedCityRef, selectedCityName, selectedBranchName, selectedBranchRef]);
 
-  // Handle branch selection
   const onBranchSelect = (name: string) => {
+    const match = branches.find(b => b.Description.toLowerCase() === name.trim().toLowerCase());
     setSelectedBranchName(name);
-    const match = branches.find(
-      (b) => b.Description.toLowerCase() === name.trim().toLowerCase()
-    );
-    if (match) {
-      setSelectedBranchRef(match.Ref);
-    }
+    setSelectedBranchRef(match?.Ref ?? "");
+    setExtraBranch(null);
+    setBranchHint("");
   };
 
   // Check if form is valid
@@ -195,8 +165,7 @@ export default function OrderForm({ onBack }: OrderFormProps) {
     return fullName.trim() && 
            phone.trim() && 
            contact.trim() && 
-           selectedCityName.trim() && // Use selectedCityName instead of cityQuery
-           selectedBranchName.trim() && 
+           selectedCityRef && selectedBranchRef &&
            items.length > 0;
   };
 
@@ -204,13 +173,11 @@ export default function OrderForm({ onBack }: OrderFormProps) {
   const handleFormSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     
-    if (!isFormValid()) {
-      alert('Будь ласка, заповніть всі обов\'язкові поля та оберіть місто зі списку');
-      return;
-    }
-
+    if (submitting.current || !isFormValid()) return;
+    submitting.current = true;
     setIsSubmitting(true);
-    
+    setSubmitError("");
+    let accepted = false;
     try {
       const orderId = createOrderId();
       const orderItems = items.map((item) => ({
@@ -222,106 +189,45 @@ export default function OrderForm({ onBack }: OrderFormProps) {
         price: item.price
       }));
 
-      // Save data to localStorage for success page
-      localStorage.setItem('totalSum', totalSum.toString());
-      localStorage.setItem('orderData', JSON.stringify({
-        orderId,
-        fullName,
-        phone,
-        contact,
-        city: selectedCityName, // Use selected city name
-        branch: selectedBranchName,
-        orderSummary,
-        totalSum,
-        comments,
-        items: orderItems
-      }));
-
-      // Prepare form data for Netlify
-      const formData = {
-        "form-name": "offline-order",
-        fullName,
-        phone,
-        contact,
-        city: selectedCityName, // Use selected city name
-        branch: selectedBranchName,
-        orderSummary,
-        totalSum: totalSum.toString(),
-        comments
+      const fields = {
+        orderId, fullName, phone, contact, city: selectedCityName, branch: selectedBranchName,
+        orderSummary, totalSum: totalSum.toString(), comments
       };
+      // Check storage without replacing a previous order on failed submission.
+      const orderData = JSON.stringify({ ...fields, totalSum, items: orderItems });
+      localStorage.setItem("miva-storage-check", "1");
+      localStorage.removeItem("miva-storage-check");
+      const detailedOrderSummary = items
+        .map((item) => {
+          let itemDetails = `• ${item.title}`;
+          itemDetails += `\n  Розмір: ${item.chosenSet}`;
+          if (item.chosenPillow) {
+            itemDetails += `\n  Наволочки: ${item.chosenPillow}`;
+          }
+          itemDetails += `\n  Кількість: ${item.quantity}`;
+          itemDetails += `\n  Ціна: ${item.price ? item.price * item.quantity : 'уточнюється'} грн`;
+          return itemDetails;
+        })
+        .join('\n\n');
 
-      console.log('Submitting form data:', formData);
-
-      // Submit to Netlify using fetch
-      await fetch("/", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: encode(formData)
-      });
-
-      console.log('Form submitted successfully');
-
-      // Відправляємо Telegram сповіщення
-      try {
-        // Збираємо детальну інформацію про замовлення
-        const detailedOrderSummary = items
-          .map((item) => {
-            let itemDetails = `• ${item.title}`;
-            itemDetails += `\n  Розмір: ${item.chosenSet}`;
-            if (item.chosenPillow) {
-              itemDetails += `\n  Наволочки: ${item.chosenPillow}`;
-            }
-            itemDetails += `\n  Кількість: ${item.quantity}`;
-            itemDetails += `\n  Ціна: ${item.price ? item.price * item.quantity : 'уточнюється'} грн`;
-            return itemDetails;
-          })
-          .join('\n\n');
-
-        await fetch("/.netlify/functions/telegram-notify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            fullName,
-            phone,
-            contact,
-            city: selectedCityName,
-            branch: selectedBranchName,
-            orderSummary: detailedOrderSummary,
-            totalSum: totalSum.toString(),
-            comments,
-            paymentMethod: 'Спосіб оплати ще не обрано',
-            orderId
-          })
-        });
-        console.log('Telegram notification sent');
-      } catch (telegramError) {
-        console.error('Telegram notification failed:', telegramError);
-        // Не блокуємо процес замовлення через помилку Telegram
-      }
-
-      // Clear cart and redirect to success page with total sum
+      const notified = await submitOrder(fields, detailedOrderSummary);
+      accepted = true;
       clearCart();
-      window.location.href = `/success.html?total=${totalSum}`;
-      
-    } catch (error) {
-      console.error('Error submitting form:', error);
-      alert('Помилка при відправці замовлення. Спробуйте ще раз.');
-    } finally {
+      localStorage.setItem("orderData", orderData);
+      localStorage.setItem("totalSum", totalSum.toString());
+      if (!notified) console.warn("Order saved; Telegram delivery not fully confirmed");
+      window.location.href = `/success.html?total=${totalSum}&orderId=${encodeURIComponent(orderId)}`;
+    } catch {
+      if (accepted) {
+        setIsSubmitting(false);
+        setSubmitError("Замовлення прийнято. Не оформлюйте повторно, зв’яжіться з менеджером щодо оплати.");
+        return;
+      }
+      submitting.current = false;
       setIsSubmitting(false);
+      setSubmitError("Не вдалося підтвердити замовлення. Кошик збережено. Перевірте зв’язок і уточніть у менеджера перед повторним надсиланням.");
     }
   };
-
-  // Cleanup timeouts on unmount
-  useEffect(() => {
-    return () => {
-      if (cityDebounceRef.current) {
-        clearTimeout(cityDebounceRef.current);
-      }
-      if (branchDebounceRef.current) {
-        clearTimeout(branchDebounceRef.current);
-      }
-    };
-  }, []);
 
   return (
     <div className="p-6">
@@ -400,15 +306,6 @@ export default function OrderForm({ onBack }: OrderFormProps) {
                 name="city"
                 value={cityQuery}
                 onChange={(e) => handleCityInput(e.target.value)}
-                onBlur={(e) => {
-                  // Check if the entered value matches any city
-                  const match = filteredCities.find(
-                    (c) => c.Description.toLowerCase() === e.target.value.trim().toLowerCase()
-                  );
-                  if (match) {
-                    onCitySelect(match.Description);
-                  }
-                }}
                 autoComplete="off"
                 required
                 disabled={isSubmitting}
@@ -424,7 +321,7 @@ export default function OrderForm({ onBack }: OrderFormProps) {
               )}
             </div>
             <datalist id="city-list">
-              {filteredCities.slice(0, 10).map((c) => ( // Показуємо максимум 10 результатів
+              {filteredCities.map((c) => (
                 <option key={c.Ref} value={c.Description} />
               ))}
             </datalist>
@@ -448,10 +345,7 @@ export default function OrderForm({ onBack }: OrderFormProps) {
                 list="branch-list"
                 name="branch"
                 value={selectedBranchName}
-                onChange={(e) => {
-                  setSelectedBranchName(e.target.value);
-                  onBranchSelect(e.target.value);
-                }}
+                onChange={(e) => onBranchSelect(e.target.value)}
                 autoComplete="off"
                 required
                 disabled={!selectedCityRef || isSubmitting || isLoadingBranches}
@@ -481,6 +375,18 @@ export default function OrderForm({ onBack }: OrderFormProps) {
               <p className="text-sm text-green-600 mt-1">✓ Обрано відділення</p>
             )}
           </label>
+
+          {extraBranch && (
+            <button type="button" className="w-full rounded-lg border p-3 text-left text-sm text-brandBrown"
+              onClick={() => {
+                setSelectedBranchRef(extraBranch.Ref);
+                setSelectedBranchName(extraBranch.Description);
+                setExtraBranch(null);
+              }}>Обрати: {extraBranch.Description}</button>
+          )}
+          {selectedBranchName && !extraBranch && !selectedBranchRef && (
+            <p role="status" className="text-sm text-brandBrown">{branchHint || "Оберіть відділення зі списку або введіть його номер."}</p>
+          )}
 
           {/* Замовлення (display only) */}
           <label className="block">
@@ -515,6 +421,7 @@ export default function OrderForm({ onBack }: OrderFormProps) {
             />
           </label>
 
+          {submitError && <p role="alert" className="text-sm text-red-700">{submitError}</p>}
           {/* Кнопка відправки */}
           <button
             type="submit"

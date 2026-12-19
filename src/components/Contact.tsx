@@ -1,4 +1,3 @@
-import React from "react";
 import { Instagram } from "lucide-react";
 
 export default function Contact() {

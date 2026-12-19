@@ -757,7 +757,12 @@ async function logBotError(chatId, stage, error, order = null, details = {}) {
     shipmentDescription: cleanText(details.shipmentDescription, 80),
     createdAt: new Date().toISOString()
   };
-  console.error('bot_operation_failed', JSON.stringify(entry));
+  // Keep the operator's private details out of the platform logs.
+  console.error('bot_operation_failed', JSON.stringify({
+    category: entry.category, stage: entry.stage, orderId: entry.orderId,
+    code: /^[a-z][a-z0-9_]{0,80}$/u.test(entry.code) ? entry.code : 'unknown_error',
+    ...(error?.settlementRole ? { settlementRole: error.settlementRole } : {})
+  }));
   try {
     await saveBotError(entry);
   } catch (storeError) {

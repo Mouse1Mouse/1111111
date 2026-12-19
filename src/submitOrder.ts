@@ -1,0 +1,26 @@
+// Only the form submission establishes acceptance. A notification failure
+// must never prompt the customer to submit the same order a second time.
+export async function submitOrder(fields: Record<string, string>, detailedSummary: string) {
+  const saved = await fetch("/", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ ...fields, "form-name": "offline-order" }).toString(),
+    signal: AbortSignal.timeout(20000)
+  });
+  if (!saved.ok) throw new Error("order_not_confirmed");
+
+  try {
+    const response = await fetch("/.netlify/functions/telegram-notify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...fields, orderSummary: detailedSummary, paymentMethod: "Спосіб оплати ще не обрано"
+      }),
+      signal: AbortSignal.timeout(10000)
+    });
+    const result = response.ok && await response.json();
+    return result?.success === true && result.sent > 0 && result.failed === 0;
+  } catch {
+    return false;
+  }
+}
