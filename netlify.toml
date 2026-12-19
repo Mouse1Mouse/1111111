@@ -22,6 +22,9 @@
 [functions."checkbox-delivery-project-retry"]
   schedule = "*/5 * * * *"
 
+[functions."miva-operations"]
+  schedule = "7,22,37,52 * * * *"
+
 [[forms]]
   name = "offline-order"
 

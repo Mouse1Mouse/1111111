@@ -1,17 +1,7 @@
 import ProductCard from "./ProductCard";
 
-const BED_SET_OPTIONS = [
-  { label: "Півтораспальний (підковдра 145×220 — 1 шт., 145×215 простирадло — 1 шт.)", price: 1650 },
-  { label: "Двоспальний (підковдра 175×220 — 1 шт., 200×220 простирадло — 1 шт.)", price: 1750 },
-  { label: "Євро (підковдра 200×220 — 1 шт., 200×220 простирадло — 1 шт.)", price: 1800 },
-  { label: "Євро Двоспальний (підковдра 200×220 — 1 шт., 220×240 простирадло — 1 шт.)", price: 1850 },
-  { label: "Сімейний (2 підковдри 145×220, 220×240 простирадло — 1 шт.)", price: 1950 }
-];
-
-const PILLOW_OPTIONS = [
-  { label: "Наволочки 50×70 (2 шт.)" },
-  { label: "Наволочки 70×70 (2 шт.)" }
-];
+import catalog from "../shop-catalog.json";
+const { sets: BED_SET_OPTIONS, pillows: PILLOW_OPTIONS } = catalog;
 
 export default function Gallery() {
   const products = [
@@ -31,7 +21,7 @@ export default function Gallery() {
     },
     { 
       id: "2",
-      title: "Світло-сірий комплект",
+      title: catalog.colors["2"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752836009/photo_2025-06-10_02-06-25_byyg4o.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752836009/photo_2025-06-10_02-06-25_byyg4o.jpg",
@@ -43,7 +33,7 @@ export default function Gallery() {
     },
     { 
       id: "5",
-      title: "Графітовий комплект",
+      title: catalog.colors["5"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752836011/photo_2025-06-10_01-39-27_y7efsh.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752836011/photo_2025-06-10_01-39-27_y7efsh.jpg",
@@ -55,7 +45,7 @@ export default function Gallery() {
     },
     { 
       id: "6",
-      title: "Ніжно-рожевий комплект",
+      title: catalog.colors["6"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1754339428/photo_2025-08-04_22-29-57_qxuync.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1754339428/photo_2025-08-04_22-29-57_qxuync.jpg",
@@ -67,7 +57,7 @@ export default function Gallery() {
     },
     { 
       id: "7",
-      title: "Чорний комплект",
+      title: catalog.colors["7"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1754336211/photo_8_2025-08-04_21-36-01_kaibkd.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1754336211/photo_8_2025-08-04_21-36-01_kaibkd.jpg",
@@ -79,7 +69,7 @@ export default function Gallery() {
     },
     { 
       id: "9",
-      title: "Білий комплект",
+      title: catalog.colors["9"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752836010/photo_2025-06-10_02-01-42_vydtid.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752836010/photo_2025-06-10_02-01-42_vydtid.jpg",
@@ -91,7 +81,7 @@ export default function Gallery() {
     },
     { 
       id: "10",
-      title: "Блакитний комплект",
+      title: catalog.colors["10"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752836008/photo_2025-06-10_18-28-42_zew2sr.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752836008/photo_2025-06-10_18-28-42_zew2sr.jpg",
@@ -103,7 +93,7 @@ export default function Gallery() {
     },
     { 
       id: "11",
-      title: "Квітень комплект",
+      title: catalog.colors["11"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752836008/photo_2025-06-10_18-30-02_ueefta.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752836008/photo_2025-06-10_18-30-02_ueefta.jpg",
@@ -115,7 +105,7 @@ export default function Gallery() {
     },
     { 
       id: "12",
-      title: "Сіра полоска комплект",
+      title: catalog.colors["12"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752836007/photo_2025-06-10_18-41-15_h6knvo.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752836007/photo_2025-06-10_18-41-15_h6knvo.jpg",
@@ -127,7 +117,7 @@ export default function Gallery() {
     },
     { 
       id: "13",
-      title: "Мармур комплект",
+      title: catalog.colors["13"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752836007/photo_2025-06-10_18-45-53_y4qjtm.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752836007/photo_2025-06-10_18-45-53_y4qjtm.jpg",
@@ -139,7 +129,7 @@ export default function Gallery() {
     },
     { 
       id: "14",
-      title: "Червоний комплект",
+      title: catalog.colors["14"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752836007/photo_2025-06-10_18-49-02_vd0h1l.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752836007/photo_2025-06-10_18-49-02_vd0h1l.jpg",
@@ -151,7 +141,7 @@ export default function Gallery() {
     },
     { 
       id: "15",
-      title: "Біла клітинка комплект",
+      title: catalog.colors["15"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752836007/photo_2_2025-07-18_13-14-59_azfjbw.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752836007/photo_2_2025-07-18_13-14-59_azfjbw.jpg",
@@ -163,7 +153,7 @@ export default function Gallery() {
     },
     { 
       id: "16",
-      title: "Сіра клітинка комплект",
+      title: catalog.colors["16"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752837752/photo_1_2025-07-18_14-22-25_ls8abk.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752837752/photo_1_2025-07-18_14-22-25_ls8abk.jpg",
@@ -175,7 +165,7 @@ export default function Gallery() {
     },
     { 
       id: "17",
-      title: "Лаванда комплект",
+      title: catalog.colors["17"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1754336210/photo_20_2025-08-04_21-36-01_mhvfvp.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1754336210/photo_20_2025-08-04_21-36-01_mhvfvp.jpg",
@@ -187,7 +177,7 @@ export default function Gallery() {
     },
     { 
       id: "18",
-      title: "Мятний комплект",
+      title: catalog.colors["18"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752838096/photo_5_2025-07-18_14-27-12_ywgr4x.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752838096/photo_5_2025-07-18_14-27-12_ywgr4x.jpg",
@@ -199,7 +189,7 @@ export default function Gallery() {
     },
     { 
       id: "19",
-      title: "Темно синій комплект",
+      title: catalog.colors["19"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752838096/photo_7_2025-07-18_14-27-12_m5m7rs.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752838096/photo_7_2025-07-18_14-27-12_m5m7rs.jpg",
@@ -211,7 +201,7 @@ export default function Gallery() {
     },
     { 
       id: "20",
-      title: "Бежевий комплект",
+      title: catalog.colors["20"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1752838096/photo_1_2025-07-18_14-27-12_foidpf.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1752838096/photo_1_2025-07-18_14-27-12_foidpf.jpg",
@@ -223,7 +213,7 @@ export default function Gallery() {
     },
     { 
       id: "21",
-      title: "Шоколад комплект",
+      title: catalog.colors["21"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1754339978/photo_2025-08-04_22-39-20_zmdjbw.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1754339978/photo_2025-08-04_22-39-20_zmdjbw.jpg",
@@ -235,7 +225,7 @@ export default function Gallery() {
     },
     { 
       id: "22",
-      title: "Смарагдовий комплект",
+      title: catalog.colors["22"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1754336212/photo_2_2025-08-04_21-36-01_s6s9i4.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1754336212/photo_2_2025-08-04_21-36-01_s6s9i4.jpg",
@@ -246,7 +236,7 @@ export default function Gallery() {
     },
     { 
       id: "23",
-      title: "Ліловий комплект",
+      title: catalog.colors["23"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1754336210/photo_15_2025-08-04_21-36-01_tubepc.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1754336210/photo_15_2025-08-04_21-36-01_tubepc.jpg",
@@ -258,7 +248,7 @@ export default function Gallery() {
     },
     { 
       id: "24",
-      title: "Молочний комплект",
+      title: catalog.colors["24"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1754336210/photo_11_2025-08-04_21-36-01_rb3y8j.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1754336210/photo_11_2025-08-04_21-36-01_rb3y8j.jpg",
@@ -270,7 +260,7 @@ export default function Gallery() {
     },
     { 
       id: "25",
-      title: "Комплект бордо",
+      title: catalog.colors["25"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1754336212/photo_5_2025-08-04_21-36-01_ubytm4.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1754336212/photo_5_2025-08-04_21-36-01_ubytm4.jpg",
@@ -282,7 +272,7 @@ export default function Gallery() {
     },
     { 
       id: "26",
-      title: "Віридіан комплект",
+      title: catalog.colors["26"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1755631912/photo_5_2025-08-19_21-31-40_ighrxl.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1755631912/photo_5_2025-08-19_21-31-40_ighrxl.jpg",
@@ -294,7 +284,7 @@ export default function Gallery() {
     },
     { 
       id: "27",
-      title: "Жовтий комплект",
+      title: catalog.colors["27"],
       imageUrl: "https://res.cloudinary.com/digiji8uz/image/upload/v1777328827/photo_2_2026-04-28_00-26-50_qlsrs5.jpg",
       images: [
         "https://res.cloudinary.com/digiji8uz/image/upload/v1777328827/photo_2_2026-04-28_00-26-50_qlsrs5.jpg",

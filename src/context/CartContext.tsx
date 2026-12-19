@@ -8,6 +8,7 @@ interface CartItem {
   chosenPillow: string;
   quantity: number;
   price?: number;
+  customFitted?: boolean;
 }
 
 interface CartContextType {

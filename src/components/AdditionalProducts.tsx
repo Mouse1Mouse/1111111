@@ -84,6 +84,7 @@ export default function AdditionalProducts() {
       chosenPillow: "",
       quantity: 1,
       price: rezPrice,
+      customFitted: isCustomValid(),
     });
   };
 

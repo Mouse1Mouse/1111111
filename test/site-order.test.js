@@ -3,7 +3,8 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { submitOrder } from '../src/submitOrder.ts';
-import { handler } from '../netlify/functions/telegram-notify.js';
+import { notifyHandler } from '../netlify/functions/telegram-notify.js';
+import { sampleOrder, fakeStore } from './fixtures/fake-ops-store.js';
 
 const fields = { orderId: 'MIVA-test-1234', city: 'Київ', totalSum: '1650', orderSummary: 'Ковдра & наволочка' };
 
@@ -39,7 +40,7 @@ test('two operators: delivery to one is counted even if the other times out', as
       if (JSON.parse(init.body).chat_id === '2') throw new TypeError('offline');
       return Response.json({ ok: true });
     });
-    const res = await handler({ httpMethod: 'POST', body: JSON.stringify(fields) });
+    const res = await notifyHandler({ httpMethod: 'POST', body: JSON.stringify(sampleOrder) },fakeStore());
     assert.deepEqual(JSON.parse(res.body), { success: true, sent: 1, failed: 1 });
     assert.equal(request.mock.callCount(), 2);
   } finally {

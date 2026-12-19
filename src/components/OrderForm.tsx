@@ -186,7 +186,8 @@ export default function OrderForm({ onBack }: OrderFormProps) {
         chosenSet: item.chosenSet,
         chosenPillow: item.chosenPillow,
         quantity: item.quantity,
-        price: item.price
+        price: item.price,
+        customFitted: item.customFitted
       }));
 
       const fields = {
@@ -210,7 +211,7 @@ export default function OrderForm({ onBack }: OrderFormProps) {
         })
         .join('\n\n');
 
-      const notified = await submitOrder(fields, detailedOrderSummary);
+      const notified = await submitOrder(fields, detailedOrderSummary, orderItems);
       accepted = true;
       clearCart();
       localStorage.setItem("orderData", orderData);

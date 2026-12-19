@@ -1,4 +1,8 @@
 import crypto from 'node:crypto';
+import { connectOrderStore } from '../lib/order-store.js';
+import { applyPayment } from '../lib/site-orders.js';
+import { db, operators, sendOnce } from '../lib/ops-store.js';
+import { telegramClient } from '../lib/telegram-client.js';
 
 let cachedPublicKey = null;
 
@@ -70,17 +74,24 @@ export const handler = async (event) => {
       return response(400, { error: 'Invalid webhook payload' });
     }
 
-    console.log('Verified Monobank webhook:', {
-      invoiceId,
-      status,
-      reference,
-      modifiedDate
-    });
-
-    // Fiscal receipt delivery stays disabled until the CheckBox production switch is enabled.
+    if (/^MIVA-\d{13}-[a-f0-9]{10,20}$/.test(reference) && modifiedDate) {
+      connectOrderStore(event);
+      const store = db(event);
+      const order = await applyPayment(store, webhookData);
+      if (!order) return response(503, { error: 'Invoice not matched' });
+      const label = { success: '✅ Оплату підтверджено', reversed: '↩️ Платіж повернено',
+        review: '⚠️ Сума відрізняється, звірте платіж', failure: '⚠️ Оплата не пройшла' }[order.status];
+      if (label) {
+        const bot = telegramClient(process.env.TELEGRAM_BOT_TOKEN);
+        await Promise.all(operators().map(chat => sendOnce(store, bot, chat,
+          'payment:' + invoiceId + ':' + order.status,
+          label + ' · сайт · ' + order.id + '\nЗамовлення: ' + order.totalAmount + ' грн',
+          { reply_markup: { inline_keyboard: [[{ text: 'Відкрити', callback_data: 'ops:' + order.id }]] } })));
+      }
+    }
     return response(200, { received: true });
   } catch (error) {
-    console.error('Monobank webhook processing failed:', error.message);
+    console.error('Monobank webhook processing failed');
     return response(500, { error: 'Webhook processing failed' });
   }
 };

@@ -100,6 +100,9 @@ import {
   saveSession
 } from '../lib/order-store.js';
 import { deriveWebhookSecret, parseChatIds, telegramClient } from '../lib/telegram-client.js';
+import { db, indexOrder, read, stateKey, operators, patchState } from '../lib/ops-store.js';
+import { panel, dashboard, warnDuplicate, compactButtons, compactCard } from '../lib/ops-dashboard.js';
+import { checkboxDeliveryAdvanceId as advanceIdForCard } from '../lib/checkbox-delivery-linked-attempt.js';
 
 const jsonResponse = (statusCode, body) => ({
   statusCode,
@@ -627,7 +630,7 @@ const MAIN_KEYBOARD = Object.freeze({
   keyboard: [
     [{ text: MENU_BUTTONS.ADD }],
     [{ text: MENU_BUTTONS.ORDERS }, { text: MENU_BUTTONS.CASH }],
-    [{ text: MENU_BUTTONS.HELP }]
+    [{ text: dashboard }, { text: MENU_BUTTONS.HELP }]
   ],
   resize_keyboard: true,
   is_persistent: true
@@ -674,6 +677,7 @@ async function getSessionForInput(chatId) {
 
 function orderButtons(order, { bankCard = false } = {}) {
   const rows = [];
+  if (order.ttn && holdsLinkedCheckboxReceipt(order)) return compactButtons(order).reply_markup;
   const linked = eligibleLinkedCheckout(order);
   if (!linked && bankCard && canSearchMonobankCard(order)) {
     rows.push([{ text: '🏦 Звірити з Monobank', callback_data: `mono_card:${order.id}` }]);
@@ -717,6 +721,10 @@ function orderButtons(order, { bankCard = false } = {}) {
 }
 
 async function sendOrder(bot, chatId, order, receiptInstructions = false, options = {}) {
+  if (order.ttn && holdsLinkedCheckboxReceipt(order) && operators().includes(String(chatId))) {
+    const state = await read(db(options.lambdaEvent),stateKey(order.id)) || {};
+    return bot.sendMessage(chatId,compactCard(order,state),compactButtons(order,state));
+  }
   return bot.sendMessage(chatId, formatOrderHtml(order, { receiptInstructions }), {
     reply_markup: orderButtons(order, options)
   });
@@ -894,6 +902,9 @@ function shipmentPreviewHtml(shipment) {
     `💰 Оголошена вартість: <b>${money(shipment.totalAmount)}</b>`,
     `💵 Післяплата NovaPay: <b>${money(shipment.codAmount)}</b>`,
     ...(shipment.linkedCheckout ? [
+      shipment.linkedCheckout.email && !shipment.linkedCheckout.fiscalIssue && !linkedAdvancePaused()
+        ? (shipment.linkedCheckout.sendEmail ? '📧 Надіслати обидва чеки через Checkbox: ' : '📧 Надсилання вимкнено · перевірте адресу: ') +
+          escapeHtml(shipment.linkedCheckout.email) : null,
       `🧾 Уже отриманий аванс: <b>${money(shipment.linkedCheckout.prepaymentKopecks / 100)}</b>`,
       LINKED_ITEM_QUESTIONS[shipment.linkedCheckout.fiscalIssue]
         ? `⚠️ ${LINKED_ITEM_QUESTIONS[shipment.linkedCheckout.fiscalIssue]} Можна створити лише ТТН; чек і проєкт створено не буде.`
@@ -936,6 +947,11 @@ function shipmentPreviewKeyboard(shipment) {
     callback_data: `np_payer:${nextPayer}:${shipment.orderId}`
   }]);
   if (shipment.weight) {
+    const preview = shipment.linkedCheckout;
+    if (preview?.email && !preview.fiscalIssue && !linkedAdvancePaused()) {
+      rows.push([{text:preview.sendEmail ? 'Не надсилати на email' : 'Підтверджую email для чеків',
+        callback_data:'np_email:' + preview.nonce + ':' + shipment.orderId}]);
+    }
     const confirmation = shipment.linkedCheckout?.nonce ? `${shipment.linkedCheckout.nonce}:` : '';
     if (shipment.linkedCheckout?.fiscalIssue) {
       rows.push([{ text: '✏️ Уточнити товар у картці', callback_data: `order_edit:${shipment.orderId}` }]);
@@ -1776,6 +1792,9 @@ async function handleMessage(bot, message, lambdaEvent) {
   const rawText = String(message.text ?? '').trim().slice(0, 8000);
   const text = cleanText(rawText, 1500);
   if (!text) return;
+  if (text === dashboard || /^\/(?:report|issues|all|client|costs?|expenses)(?:\s|$)/u.test(text)) {
+    return panel({ store: db(), bot, chat: chatId, input: text, actor: message });
+  }
 
   if (/^\/mono_status(?:@\w+)?(?:\s|$)/iu.test(rawText)) {
     await handleMonobankStatus(bot, message, rawText, lambdaEvent);
@@ -1846,7 +1865,7 @@ async function handleMessage(bot, message, lambdaEvent) {
 async function handleCallback(bot, callback, lambdaEvent) {
   const chatId = String(callback.message?.chat?.id || '');
   const callbackParts = String(callback.data || '').split(':');
-  const action = callbackParts[0];
+  let action = callbackParts[0];
   const id = callbackParts.at(-1);
   const cardOperator = { chat: callback.message?.chat, from: callback.from };
   const bankCard = monobankCardOperator(cardOperator);
@@ -1858,6 +1877,19 @@ async function handleCallback(bot, callback, lambdaEvent) {
     console.warn('telegram_callback_ack_failed', cleanText(error?.message, 120));
   }
 
+  if (['ops','detail','history','all','lookup','issues','costs','report'].includes(action)) {
+    return panel({ store: db(), bot, chat: chatId, input: callback.data, actor: cardOperator,
+      showInstagram: order => sendOrder(bot,chatId,order,false,cardOptions) });
+  }
+  if (action === 'distinct' || action === 'opcancel') {
+    const current = await getSessionForModes(chatId,['confirm_ai_order','confirm_new_order']);
+    if (!current || current.draft?.id !== id) return bot.sendMessage(chatId,'Ця картка вже неактуальна.');
+    if (action === 'opcancel') {
+      await clearSession(chatId);
+      return sendMainMenu(bot,chatId,'Нову картку не створювали.');
+    }
+    action = current.mode === 'confirm_ai_order' ? 'ai_save' : 'save';
+  }
   if (action === 'mono_pick') {
     if (callbackParts.length === 2) await confirmMonobankCandidate(bot, callback, id, lambdaEvent);
     return;
@@ -2124,7 +2156,10 @@ async function handleCallback(bot, callback, lambdaEvent) {
       return;
     }
     const order = createOrder(state.draft, { chatId });
-    await saveOrder(order);
+    if (await warnDuplicate(db(lambdaEvent), bot, chatId, order, callbackParts[0] === 'distinct' && callbackParts[1])) return;
+    const newCard = await db(lambdaEvent).setJSON('orders/' + order.id + '.json',order,{onlyIfNew:true});
+    if (!newCard.modified) return bot.sendMessage(chatId,'Картку вже збережено. Відкрийте /orders.');
+    await indexOrder(db(lambdaEvent),order).catch(() => console.warn('ops_index_pending'));
     await clearSession(chatId);
     await replaceOrSendMessage(
       bot,
@@ -2143,7 +2178,13 @@ async function handleCallback(bot, callback, lambdaEvent) {
       return;
     }
     const existing = await getOrder(id, lambdaEvent, cardOptions);
-    const order = existing || await saveOrder(session.draft);
+    if (!existing && await warnDuplicate(db(lambdaEvent),bot,chatId,session.draft,callbackParts[0] === 'distinct' && callbackParts[1])) return;
+    const order = existing || session.draft;
+    if (!existing) {
+      const saved = await db(lambdaEvent).setJSON('orders/'+id+'.json',order,{onlyIfNew:true});
+      if (!saved.modified) return bot.sendMessage(chatId,'Картку вже збережено. Відкрийте /orders.');
+    }
+    await indexOrder(db(lambdaEvent),order).catch(() => console.warn('ops_index_pending'));
     await clearSession(chatId);
     await replaceOrSendMessage(
       bot,
@@ -2517,6 +2558,20 @@ async function handleCallback(bot, callback, lambdaEvent) {
     return;
   }
 
+  if (action === 'np_email') {
+    const session = await getSessionForModes(chatId,['confirm_nova_poshta_ttn']);
+    const shipment = session?.shipment;
+    const shown = shipment?.linkedCheckout;
+    if (!isPrivateBankOperator(cardOperator) || !shown?.email || shown.email !== order.email || order.ttn ||
+        session.orderId !== id || !shown.nonce || shown.nonce !== callbackParts[1] ||
+        !acceptLinkedCheckoutAdvance(order,shipment,{operatorAuthorized:true})) {
+      return bot.sendMessage(chatId,'Попередній перегляд застарів. Відкрийте створення ТТН ще раз.');
+    }
+    const next = { ...shipment,linkedCheckout:{...shown,sendEmail:!shown.sendEmail} };
+    next.linkedCheckout = linkedCheckoutPreview(order,next);
+    return sendShipmentPreview(bot,chatId,{...session,shipment:next},callback.message.message_id);
+  }
+
   if (action === 'np_create') {
     const session = await getSessionForModes(chatId, ['confirm_nova_poshta_ttn']);
     const messageId = callback.message?.message_id;
@@ -2623,6 +2678,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
     let linkedPrepared = null;
     let linkedSelected = false;
     let linkedFiscalPaused = false;
+    let savedOrder;
     try {
       let checkout = null;
       let checkoutStorage = null;
@@ -2699,6 +2755,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
         await saveOrder(updated);
       }
       await completeAction('create-ttn', id, { ttn: waybill.ttn, ref: waybill.ref });
+      savedOrder = updated;
       linkedSelected = Boolean(checkout);
       if (linked.kind === 'prepared') linkedPrepared = linked;
       await clearSession(chatId);
@@ -2756,6 +2813,13 @@ async function handleCallback(bot, callback, lambdaEvent) {
         } });
       } catch { result = { kind: 'advance_unknown' }; }
       await bot.sendMessage(chatId, linkedCheckoutNotice(result));
+      if (savedOrder && result.kind === 'created' && operators().includes(chatId)) {
+        const facts = { advance: advanceIdForCard(savedOrder.ttn), project:'waiting', checkedAt:new Date().toISOString() };
+        try {
+          await patchState(db(lambdaEvent),id,facts);
+          await bot.editMessageText(chatId,messageId,compactCard(savedOrder,facts),compactButtons(savedOrder,facts));
+        } catch { console.warn('ops_card_refresh_pending'); }
+      }
     } else if (checkboxPilot) {
       // Payment project status is independent of waybill creation. Never run
       // this from an old callback, after a failed save, or in the TTN catch.
@@ -2773,6 +2837,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
       }
       await bot.sendMessage(chatId, checkboxDeliveryPilotNotice(result));
     }
+    if (savedOrder) await indexOrder(db(lambdaEvent), savedOrder).catch(() => console.warn('ops_index_pending'));
     return;
   }
 

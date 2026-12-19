@@ -1,3 +1,7 @@
+import { connectOrderStore } from '../lib/order-store.js';
+import { db } from '../lib/ops-store.js';
+import { reserveInvoice, bindInvoice } from '../lib/site-orders.js';
+
 function getSiteUrl() {
   return (process.env.URL || 'https://miva.com.ua').replace(/\/$/, '');
 }
@@ -56,7 +60,7 @@ function normalizeItems(items) {
   });
 }
 
-export const handler = async (event) => {
+export const invoiceHandler = async (event, store) => {
   if (event.httpMethod === 'OPTIONS') {
     return response(200, { ok: true });
   }
@@ -82,7 +86,18 @@ export const handler = async (event) => {
       return response(400, { error: 'Order amount or ID is invalid' });
     }
 
-    const email = String(requestData.customerEmail || '').trim();
+    const reservation = await reserveInvoice(store, requestData);
+    if (!reservation) return response(409, { error: 'Order not verified' });
+    const { invoice, order, reserved } = reservation;
+    if (!reserved) {
+      if (invoice?.url && invoice.invoiceId && Date.now() - invoice.reservedAt < 86400000 &&
+          ['awaiting_payment','created','processing'].includes(order.status)) {
+        return response(200, { success: true, invoiceUrl: invoice.url, invoiceId: invoice.invoiceId });
+      }
+      return response(409, { error: 'Invoice requires review' });
+    }
+
+    const email = order.email;
     const customerEmails = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? [email] : [];
     const siteUrl = getSiteUrl();
     const invoiceData = {
@@ -108,7 +123,7 @@ export const handler = async (event) => {
         'X-Cms-Version': '1.0',
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify(invoiceData)
+      body: JSON.stringify(invoiceData), redirect: 'error', signal: AbortSignal.timeout(12000)
     });
 
     const responseData = await monoResponse.json().catch(() => ({}));
@@ -117,13 +132,20 @@ export const handler = async (event) => {
       return response(502, { error: 'Unable to create payment invoice' });
     }
 
+    await bindInvoice(store, invoice, responseData);
     return response(200, {
       success: true,
       invoiceUrl: responseData.pageUrl,
       invoiceId: responseData.invoiceId
     });
   } catch (error) {
-    console.error('Invoice request rejected:', error.message);
+    console.error('Invoice request rejected');
     return response(400, { error: 'Invalid order data' });
   }
 };
+
+export async function handler(event) {
+  if (event.httpMethod !== 'POST') return invoiceHandler(event);
+  connectOrderStore(event);
+  return invoiceHandler(event, db(event));
+}

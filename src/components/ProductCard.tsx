@@ -146,6 +146,7 @@ export default function ProductCard({ item }: ProductCardProps) {
       chosenPillow: selectedPillowOption,
       quantity,
       price: finalPrice,
+      customFitted: includeRezinka && isCustomRezValid(),
     });
   };
 

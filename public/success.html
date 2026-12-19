@@ -231,7 +231,7 @@
               'Content-Type': 'application/json'
             },
             body: JSON.stringify({
-              amount: parseInt(totalSum),
+              amount: Number(totalSum),
               orderId: newOrderId,
               customerName: orderData.fullName || 'Клієнт MIVA', 
               customerEmail: safeEmail,
@@ -270,24 +270,7 @@
         } catch (error) {
           button.innerHTML = originalText;
           button.disabled = false;
-          // Show user-friendly error message
-          let errorMessage = 'Невірний email або помилка оплати. ';
-          
-          if (error.message.includes('Failed to fetch')) {
-            errorMessage += 'Перевірте підключення до інтернету.';
-          } else if (error.message.includes('HTTP 500')) {
-            errorMessage += 'Тимчасова помилка сервера.';
-          } else if (error.message.includes('HTTP 404')) {
-            errorMessage += 'Сервіс оплати тимчасово недоступний.';
-          } else if (error.message.includes('400')) {
-            errorMessage += 'Некоректні дані замовлення.';
-          } else {
-            errorMessage += 'Зв’яжіться з менеджером для перевірки.';
-          }
-          
-          errorMessage += ' Будь ласка, спробуйте ще раз або оберіть банківський переказ.';
-          
-          console.log('🚨 Показуємо помилку користувачу:', errorMessage);
+          const errorMessage = 'Не вдалося підтвердити рахунок. Замовлення вже записано. Якщо ви почали оплату, не платіть повторно. Зверніться до менеджера з номером замовлення: ' + (orderId || '—');
           alert(errorMessage);
         }
       }

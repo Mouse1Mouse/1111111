@@ -7,7 +7,7 @@ import { linkedCheckoutPreview } from '../netlify/lib/checkbox-delivery-linked.j
 
 async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongChain = false, callback,
   stale = false, mutateDuringCarrier = false, createdBeforeCutover = false, closedShift = false,
-  advancePaused = false, fittedEuro = false } = {}) {
+  advancePaused = false, fittedEuro = false, sendEmail = false } = {}) {
   const mixed = mode === 'linked';
   const total = fittedEuro ? 2250 : 1750;
   const advance = mixed ? 200 : 0;
@@ -25,7 +25,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
   const attemptKey = `actions/checkbox-delivery/${ttn}.json`;
   const nonce = 'validNonce12';
   const order = createOrder({ id, customerName: 'Synthetic customer', phone: '+380671111111',
-    itemsSummary: fittedEuro
+    email:'test@example.com', itemsSummary: fittedEuro
       ? 'комплект постільної білизни, Євро; наволочки (2 шт), 50/70; простирадло на резинці, 165/200/25; 2250 грн'
       : 'Комплект постільної білизни двоспальний', totalAmount: total, prepaymentAmount: advance },
   createdBeforeCutover ? { now: new Date(Date.now() - 3_600_000).toISOString() } : {});
@@ -74,7 +74,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     }
     if (['ordinary-blobs.invalid', 'signed-storage.example.com'].includes(url.hostname)) {
       const path = decodeURIComponent(url.pathname);
-      const marker = /\/(orders|updates|actions|sessions|errors)\//u.exec(path);
+      const marker = /\/(orders|updates|actions|sessions|errors|ops)\//u.exec(path);
       assert.ok(marker, 'only expected journal/order/session paths');
       const key = path.slice(marker.index + 1);
       if (key === attemptKey) assert.equal(url.hostname, 'signed-storage.example.com');
@@ -125,6 +125,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
           : [['MIVA-BED-200', 175000, 1000]]);
         assert.equal(payload.payments[0].value, 20000);
         assert.equal(payload.ettn, ttn);
+        assert.deepEqual(payload.delivery,sendEmail ? {emails:['test@example.com']} : undefined);
         if (advanceStatus === 'unknown') throw new Error('simulated lost fiscal reply');
         if (advanceStatus === 'pending') return Response.json({ ...advanceDone, status: 'CREATED', fiscal_code: null,
           pre_payment_relation_id: null, fiscal_date: null }, { status: 201 });
@@ -147,6 +148,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
       assert.equal(payload.receipt_body.relationId, relationId);
       assert.equal(payload.receipt_body.payments[0].ettn, ttn);
       assert.equal(payload.receipt_body.payments[0].value, cod * 100);
+      assert.deepEqual(payload.receipt_body.delivery,sendEmail ? {emails:['test@example.com']} : undefined);
       return Response.json({ id: projectId, ettnNumber: ttn, receiptRelationId: relationId, totalSum: cod * 100,
         cashRegister: { id: registerId }, status: 'created' });
     }
@@ -165,7 +167,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     'x-nf-site-id': siteId, 'x-nf-deploy-id': 'synthetic-deploy' },
   blobs: Buffer.from(JSON.stringify({ url: 'https://ordinary-blobs.invalid', token: 'synthetic-blob-token' })).toString('base64'),
   body: JSON.stringify({ update_id: ++updateId, callback_query: { id: 'synthetic',
-    data: `${action}:${action === 'np_create' && suppliedNonce ? `${suppliedNonce}:` : ''}${id}`,
+    data: `${action}:${['np_create','np_email'].includes(action) && suppliedNonce ? `${suppliedNonce}:` : ''}${id}`,
     from: { id: 42, is_bot: false }, message: { chat: { id: 42, type: 'private' }, message_id: 7 } } }) });
   try {
     if (callback) {
@@ -213,8 +215,9 @@ test('same Telegram click attests the card advance, issues it and links the actu
   mode: 'linked', callback: async ({ click, messages, outbound, data, orderKey, attemptKey }) => {
     assert.equal((await click('np_create')).statusCode, 200);
     assert.equal(JSON.parse(data.get(attemptKey).text).state, 'created');
-    assert.match(messages.at(-1).text, /Аванс фіскалізовано.*Проєкт на залишок прив’язано/u);
-    assert.match(messages.at(-1).text, /зараз його ще не підтверджено/u);
+    assert.match(messages.at(-2).text, /Аванс фіскалізовано.*Проєкт на залишок прив’язано/u);
+    assert.match(messages.at(-2).text, /зараз його ще не підтверджено/u);
+    assert.match(messages.at(-1).text, /Проєкт є/u);
     const saved = JSON.parse(data.get(orderKey).text);
     assert.equal(saved.receiptNumber, '');
     assert.equal(saved.fiscalReceipt, undefined);
@@ -233,7 +236,7 @@ test('Telegram links a Euro set and a 165x200x25 fitted sheet with a 200 advance
   mode: 'linked', fittedEuro: true, callback: async ({ click, messages, outbound, data, attemptKey }) => {
     assert.equal((await click('np_create')).statusCode, 200);
     assert.equal(JSON.parse(data.get(attemptKey).text).state, 'created');
-    assert.match(messages.at(-1).text, /Аванс фіскалізовано.*Проєкт на залишок прив’язано/u);
+    assert.match(messages.at(-2).text, /Аванс фіскалізовано.*Проєкт на залишок прив’язано/u);
     assert.equal(outbound.filter(path => path === '/api/v1/prepayment-receipts').length, 1);
     assert.equal(outbound.filter(path => path === '/api/v1/ettn/prepayment').length, 1);
   }
@@ -291,6 +294,18 @@ test('a closed production shift is reported before creating a waybill or consumi
     assert.deepEqual(outbound, ['/api/v1/cash-registers/info', '/api/v1/cashier/signinPinCode', '/api/v1/cashier/shift']);
     assert.match(messages.at(-1).text, /ТТН не створено.*відкриту зміну/u);
     assert.equal(data.has(attemptKey), false);
+  }
+}));
+
+test('only explicit email selection applies to both linked documents; selection invalidates old button',()=>checkoutFixture({
+  mode:'linked',sendEmail:true,callback:async ({click,data,attemptKey,outbound})=>{
+    await click('np_email');
+    const stamp = JSON.parse(data.get('sessions/42.json').text).shipment.linkedCheckout;
+    assert.equal(stamp.sendEmail,true);
+    await click('np_create');
+    assert.deepEqual(outbound,[]);
+    await click('np_create',stamp.nonce);
+    assert.equal(JSON.parse(data.get(attemptKey).text).state,'created');
   }
 }));
 

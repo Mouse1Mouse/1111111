@@ -144,8 +144,12 @@ export function linkedCheckoutPreview(order, shipment, options = {}) {
   const start = (options.env ?? process.env).MIVA_CHECKBOX_LINKED_START_AT;
   const catalog = matchOrderSummaryToCatalog(order.itemsSummary, sums.totalKopecks / 100, { mode: BASE_FISCAL_CATALOG });
   const fiscalItems = catalog.items.map(({ sku, name, quantity, unitPrice }) => ({ sku, name, quantity, unitPrice }));
+  const email = typeof order.email === 'string' && order.email.length <= 160 &&
+    /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,63}$/iu.test(order.email) ? order.email : null;
+  const sendEmail = !!email && shipment.linkedCheckout?.sendEmail === true;
   return { ...sums, senderPhone, start, orderHash: hash([order.id, order.createdAt, order.phone, order.email,
-    order.itemsSummary, sums, senderPhone, start]), fiscalItems, fiscalIssue: catalog.issue };
+    order.itemsSummary, sums, senderPhone, start,...(sendEmail ? ['email'] : [])]),
+    ...(email ? { email, sendEmail } : {}), fiscalItems, fiscalIssue: catalog.issue };
 }
 
 export function acceptLinkedCheckoutAdvance(order, shipment, { operatorAuthorized, ...options } = {}) {
@@ -153,6 +157,7 @@ export function acceptLinkedCheckoutAdvance(order, shipment, { operatorAuthorize
   const expected = linkedCheckoutPreview(order, shipment, options);
   const shown = shipment.linkedCheckout;
   if (!expected || expected.orderHash !== shown.orderHash || expected.start !== shown.start ||
+      (shown.sendEmail === true && (!expected.sendEmail || shown.email !== expected.email)) ||
       expected.prepaymentKopecks !== shown.prepaymentKopecks || expected.codKopecks !== shown.codKopecks ||
       expected.totalKopecks !== shown.totalKopecks || expected.senderPhone !== shown.senderPhone ||
       expected.fiscalIssue !== shown.fiscalIssue || hash(expected.fiscalItems) !== hash(shown.fiscalItems ?? null) ||
@@ -227,10 +232,11 @@ export function holdsLinkedCheckboxReceipt(order) {
     start <= created && created <= time && /^380\d{9}$/u.test(m.senderPhone ?? ''));
 }
 
-function checkoutPlan(order, senderPhone, taxCode, fiscalItems) {
+function checkoutPlan(order, senderPhone, taxCode, fiscalItems, sendEmail = false) {
   if (hasReceiptOrSettlement(order) || order.status !== ORDER_STATUSES.AWAITING_NOVAPAY || !order.prepaymentReceivedAt) return null;
   return buildCheckboxLinkedDeliveryPlan({ order, taxCode, senderPhone,
-    receiptId: checkboxDeliveryAdvanceId(order.ttn), deliveryChannel: 'none', fiscalItems });
+    receiptId: checkboxDeliveryAdvanceId(order.ttn), deliveryChannel: sendEmail ? 'email' : 'none',
+    verifiedDeliveryContact: sendEmail ? order.email : undefined, fiscalItems });
 }
 
 export function planLinkedCheckout({ accepted, order, shipment, waybill }, { env = process.env, now = Date.now() } = {}) {
@@ -243,11 +249,14 @@ export function planLinkedCheckout({ accepted, order, shipment, waybill }, { env
     return safe('not_eligible');
   }
   const senderPhone = accepted.preview.senderPhone;
-  const plan = checkoutPlan(order, senderPhone, selected.taxCode, fiscalItems);
+  const sendEmail = accepted.preview.sendEmail === true;
+  if (sendEmail && (!order.email || order.email !== accepted.preview.email)) return safe('not_eligible');
+  const plan = checkoutPlan(order, senderPhone, selected.taxCode, fiscalItems, sendEmail);
   if (!plan) return safe('not_eligible');
   return { kind: 'prepared', intent: { version: 2, state: 'linked_hold', orderId: order.id, ttn: order.ttn,
     preparedAt: preview.preparedAt, start: selected.start, registerRef: selected.registerRef,
-    senderPhone, payloadHash: hash(plan), ...(fiscalItems ? { fiscalItems, fiscalSourceHash: hash(order.itemsSummary) } : {}) } };
+    senderPhone, payloadHash: hash(plan), ...(sendEmail ? { sendEmail:true } : {}),
+    ...(fiscalItems ? { fiscalItems, fiscalSourceHash: hash(order.itemsSummary) } : {}) } };
 }
 
 // The carrier and hold must already be saved. All uncertain fiscal operations
@@ -286,7 +295,7 @@ export async function registerLinkedCheckout({ prepared, readOrder, lambdaEvent,
     const order = await readOrder(intent.orderId);
     if (!holdsLinkedCheckboxReceipt(order) || hash(order.checkboxDeliveryIntent) !== hash(intent)) return null;
     if (intent.fiscalItems !== undefined && intent.fiscalSourceHash !== hash(order.itemsSummary ?? '')) return null;
-    const plan = checkoutPlan(order, intent.senderPhone, selected.taxCode, intent.fiscalItems);
+    const plan = checkoutPlan(order, intent.senderPhone, selected.taxCode, intent.fiscalItems, intent.sendEmail === true);
     if (recovery) {
       if (!plan || plan.prepaymentKopecks !== recovery.prepaymentKopecks || plan.codKopecks !== recovery.codKopecks ||
           (!recovery.automatic && ![order.createdAt, order.prepaymentReceivedAt, intent.preparedAt].every(value =>

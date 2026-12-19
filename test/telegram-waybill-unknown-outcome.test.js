@@ -213,9 +213,13 @@ test('only a newly persisted bot-created TTN gets a local Checkbox Delivery prev
     const url = new URL(String(input));
     const method = String(options.method || 'get').toLowerCase();
     outbound.push(url.hostname);
+    if (url.hostname === 'api.netlify.com') {
+      assert.match(url.pathname,/^\/api\/v1\/blobs\/synthetic-site\/site:miva-instagram-orders\/ops\//);
+      return ok({url:'https://fake-blobs.invalid'+url.pathname});
+    }
     if (url.hostname === 'fake-blobs.invalid') {
       const path = decodeURIComponent(url.pathname);
-      const marker = ['/actions/', '/sessions/', '/orders/', '/updates/', '/errors/'].find(part => path.includes(part));
+      const marker = ['/actions/', '/sessions/', '/orders/', '/updates/', '/errors/', '/ops/'].find(part => path.includes(part));
       assert.ok(marker, 'only existing storage namespaces can be touched');
       const key = path.slice(path.indexOf(marker) + 1);
       if (method === 'get') return values.has(key) ? new Response(values.get(key), { status: 200,
@@ -280,7 +284,8 @@ test('only a newly persisted bot-created TTN gets a local Checkbox Delivery prev
     assert.equal(manual.ttn, '20450000000013');
     assert.equal(manual.checkboxDeliveryPreview, undefined, 'manual TTN is not a bot-created TTN');
     assert.equal(carrierPosts, 1, 'replay, old TTN, and manually attached TTN must not contact the carrier');
-    assert.deepEqual(new Set(outbound), new Set(['fake-blobs.invalid', 'api.telegram.org', 'api.novaposhta.ua']));
+    assert.ok(JSON.parse(values.get('ops/shipments')).entries[freshId].ttn === newTtn);
+    assert.deepEqual(new Set(outbound), new Set(['fake-blobs.invalid', 'api.netlify.com','api.telegram.org', 'api.novaposhta.ua']));
   } finally {
     globalThis.fetch = originalFetch;
     for (const name of names) { if (old[name] === undefined) delete process.env[name]; else process.env[name] = old[name]; }

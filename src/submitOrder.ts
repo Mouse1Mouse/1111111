@@ -1,6 +1,6 @@
 // Only the form submission establishes acceptance. A notification failure
 // must never prompt the customer to submit the same order a second time.
-export async function submitOrder(fields: Record<string, string>, detailedSummary: string) {
+export async function submitOrder(fields: Record<string, string>, detailedSummary: string, items: unknown[] = []) {
   const saved = await fetch("/", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -14,7 +14,7 @@ export async function submitOrder(fields: Record<string, string>, detailedSummar
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        ...fields, orderSummary: detailedSummary, paymentMethod: "Спосіб оплати ще не обрано"
+        ...fields, items, orderSummary: detailedSummary, paymentMethod: "Спосіб оплати ще не обрано"
       }),
       signal: AbortSignal.timeout(10000)
     });

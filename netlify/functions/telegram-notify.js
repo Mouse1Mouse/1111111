@@ -1,3 +1,7 @@
+import { connectOrderStore } from '../lib/order-store.js';
+import { db } from '../lib/ops-store.js';
+import { registerSiteOrder } from '../lib/site-orders.js';
+
 const MAX_TELEGRAM_MESSAGE_LENGTH = 4096;
 
 function getAllowedOrigin(event) {
@@ -93,7 +97,7 @@ ${orderId ? `🆔 <b>ID замовлення:</b> ${orderId}\n` : ''}${comments 
   return message.slice(0, MAX_TELEGRAM_MESSAGE_LENGTH);
 }
 
-export const handler = async (event) => {
+export const notifyHandler = async (event, store) => {
   if (event.httpMethod === 'OPTIONS') {
     return response(event, 200, { ok: true });
   }
@@ -105,13 +109,14 @@ export const handler = async (event) => {
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
   const chatIds = parseChatIds(process.env.TELEGRAM_CHAT_IDS);
 
-  if (!botToken || chatIds.length === 0) {
-    console.error('Telegram environment variables are not configured');
-    return response(event, 500, { error: 'Telegram integration is not configured' });
-  }
-
   try {
     const order = JSON.parse(event.body || '{}');
+    const { value, changed } = await registerSiteOrder(store, order);
+    if (!changed) return response(event, 200, { success: true, duplicate: true });
+    order.orderSummary = value.itemsSummary;
+    order.totalSum = value.totalAmount;
+    order.paymentMethod = 'Оплату ще не підтверджено';
+    if (!botToken || !chatIds.length) return response(event, 500, { error: 'Telegram unavailable' });
     const message = buildMessage(order);
 
     const results = await Promise.allSettled([...new Set(chatIds)].map(async (chatId) => {
@@ -120,7 +125,8 @@ export const handler = async (event) => {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ chat_id: chatId, text: message, parse_mode: 'HTML' }),
+          body: JSON.stringify({ chat_id: chatId, text: message, parse_mode: 'HTML',
+            reply_markup: { inline_keyboard: [[{ text:'Статус замовлення',callback_data:'ops:'+value.id }]] } }),
           signal: AbortSignal.timeout(7000)
         }
       );
@@ -143,3 +149,9 @@ export const handler = async (event) => {
     return response(event, 400, { error: 'Invalid order data' });
   }
 };
+
+export async function handler(event) {
+  if (event.httpMethod !== 'POST') return notifyHandler(event);
+  connectOrderStore(event);
+  return notifyHandler(event, db(event));
+}

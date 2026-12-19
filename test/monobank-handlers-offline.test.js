@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { createSign, generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
-import { handler as createInvoice } from '../netlify/functions/create-invoice.js';
+import { invoiceHandler } from '../netlify/functions/create-invoice.js';
+import { registerSiteOrder } from '../netlify/lib/site-orders.js';
+import { fakeStore, sampleOrder } from './fixtures/fake-ops-store.js';
 import { handler as paymentWebhook } from '../netlify/functions/payment-webhook.js';
 
 const fakeToken = 'offline-test-token';
@@ -34,11 +36,16 @@ async function offlineEnvironment(mockFetch, run) {
 const invoiceEvent = (overrides = {}) => ({
   httpMethod: 'POST',
   body: JSON.stringify({
-    orderId: 'MIVA-OFFLINE-TEST-1', amount: 250,
-    items: [{ id: 'TEST', title: 'Тестовий товар', quantity: 2, price: 125 }],
+    orderId:sampleOrder.orderId, amount:250, customerName:sampleOrder.fullName,
+    customerEmail:sampleOrder.contact, items:sampleOrder.items,
     ...overrides
   })
 });
+
+async function createInvoice(event, store = fakeStore()) {
+  await registerSiteOrder(store,sampleOrder);
+  return invoiceHandler(event,store);
+}
 
 test('invoice handler sends the validated total and returns the mocked Monobank invoice', async () => {
   const calls = [];
@@ -49,12 +56,14 @@ test('invoice handler sends the validated total and returns the mocked Monobank 
     assert.equal(options.method, 'POST');
     assert.equal(options.headers['X-Token'], fakeToken);
     calls.push(JSON.parse(options.body));
-    return json({ pageUrl: 'https://fake-payment.invalid/1', invoiceId: 'offline-invoice-1' });
+    return json({ pageUrl: 'https://pay.monobank.ua/offline', invoiceId: 'offline-invoice-1' });
   }, async () => {
-    const response = await createInvoice(invoiceEvent());
+    const store = fakeStore();
+    const response = await createInvoice(invoiceEvent(),store);
+    assert.deepEqual(await createInvoice(invoiceEvent(),store),response);
     assert.equal(response.statusCode, 200);
     assert.deepEqual(JSON.parse(response.body), {
-      success: true, invoiceUrl: 'https://fake-payment.invalid/1', invoiceId: 'offline-invoice-1'
+      success: true, invoiceUrl: 'https://pay.monobank.ua/offline', invoiceId: 'offline-invoice-1'
     });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].amount, 25000);

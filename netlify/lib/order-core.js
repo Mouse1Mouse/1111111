@@ -436,7 +436,7 @@ export function statusLabel(status) {
   const labels = {
     [ORDER_STATUSES.AWAITING_PREPAYMENT]: 'очікує передоплату',
     [ORDER_STATUSES.READY_TO_SHIP]: 'можна додати ТТН',
-    [ORDER_STATUSES.AWAITING_NOVAPAY]: 'очікує NovaPay',
+    [ORDER_STATUSES.AWAITING_NOVAPAY]: 'ТТН створено · післяплата',
     [ORDER_STATUSES.READY_FOR_RECEIPT]: 'потрібно пробити чек',
     [ORDER_STATUSES.CLOSED]: 'виконано без фіскального чека',
     [ORDER_STATUSES.RECEIPT_DONE]: 'чек готовий',
