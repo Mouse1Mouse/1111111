@@ -85,6 +85,8 @@ test('report keyboard, date command, repeat click and nested callbacks all use t
   assert.match((await f.press('/report 2026-01-02')).text,/MIVA · 2026-01-02/);
   assert.match((await f.press('/report 2026-02-31')).text,/Дата:/);
   const rows=report.reply_markup.inline_keyboard;
+  assert.equal(rows[2][0].web_app.url,'https://miva.com.ua/hub/');
+  assert.deepEqual((await f.press('/hub')).reply_markup.inline_keyboard, [rows[2]]);
   assert.match((await f.press(rows[0][1].callback_data,true)).text,/Потребують уваги/);
   assert.match((await f.press(rows[0][0].callback_data,true)).text,/Сайт \+ Instagram/);
   assert.match((await f.press(rows[1][0].callback_data,true)).text,/Собівартість/);

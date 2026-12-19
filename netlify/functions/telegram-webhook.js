@@ -101,7 +101,7 @@ import {
 } from '../lib/order-store.js';
 import { deriveWebhookSecret, parseChatIds, telegramClient } from '../lib/telegram-client.js';
 import { db, indexOrder, read, stateKey, operators, patchState } from '../lib/ops-store.js';
-import { panel, dashboard, warnDuplicate, compactButtons, compactCard } from '../lib/ops-dashboard.js';
+import { panel, dashboard, hubButton, warnDuplicate, compactButtons, compactCard } from '../lib/ops-dashboard.js';
 import { readCheckboxShift } from '../lib/delivery-audit.js';
 import { checkboxDeliveryAdvanceId as advanceIdForCard } from '../lib/checkbox-delivery-linked-attempt.js';
 
@@ -1808,6 +1808,14 @@ async function handleMessage(bot, message, lambdaEvent) {
   const rawText = String(message.text ?? '').trim().slice(0, 8000);
   const text = cleanText(rawText, 1500);
   if (!text) return;
+  if (/^\/hub(?:@\w+)?$/iu.test(text)) {
+    if (!process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS || !isPrivateBankOperator(message) || !operators().includes(chatId)) {
+      return bot.sendMessage(chatId, 'Кабінет доступний лише операторам у приватному чаті.');
+    }
+    return bot.sendMessage(chatId, 'MIVA Hub · Замовлення, клієнти та звіти', {
+      reply_markup: { inline_keyboard: [[hubButton]] }
+    });
+  }
   if (text === dashboard || /^\/(?:report|issues|all|client|costs?|expenses)(?:\s|$)/u.test(text)) {
     return openOperationsPanel(lambdaEvent, { bot, chat: chatId, input: text, actor: message });
   }

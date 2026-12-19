@@ -8,6 +8,7 @@ const h = value => escapeHtml(String(value ?? ''));
 const button = (text, callback_data) => ({ text, callback_data });
 const options = rows => ({ reply_markup: { inline_keyboard: rows } });
 export const dashboard = '📊 Звіт і контроль';
+export const hubButton = { text:'Відкрити MIVA Hub', web_app:{url:'https://miva.com.ua/hub/'} };
 const labels = {
   awaiting_payment: 'оплату не підтверджено', created: 'рахунок створено', processing: 'банк обробляє',
   hold: 'резерв коштів', success: 'оплачено', reversed: 'повернено', review: 'звірити суму',
@@ -108,7 +109,8 @@ export async function panel({ store, bot, chat, input, actor, showInstagram }) {
     if (!validDay(day)) return bot.sendMessage(chat,'Дата: /report РРРР-ММ-ДД');
     return bot.sendMessage(chat,await report(store,await reportRows(store,day),day),
       options([[button('Усі замовлення','all:0'),button('⚠️ Перевірити','issues')],
-        [button('Витрати','costs'),button('Історія клієнта','lookup')]]));
+        [button('Витрати','costs'),button('Історія клієнта','lookup')],
+        ...(process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS ? [[hubButton]] : [])]));
   }
   if (cmd === '/costs' || cmd === 'costs') return bot.sendMessage(chat,costHelp);
   if (cmd === '/cost' || cmd === '/expenses') return bot.sendMessage(chat,await recordCosts(store,input));
