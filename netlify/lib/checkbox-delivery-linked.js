@@ -105,6 +105,13 @@ function rollout(env, now) {
   }, taxCode: Number(tax) };
 }
 
+export function linkedOpeningMode(env = process.env, now = Date.now()) {
+  if (linkedAdvancePaused(env)) return 'paused';
+  if (!rollout(env, now)) return 'unavailable';
+  if (env.MIVA_CHECKBOX_LINKED_AUTO_OPEN !== 'enabled') return 'manual';
+  return closeWindow(now) ? 'night' : 'automatic';
+}
+
 function hasReceiptOrSettlement(order) {
   return !order || order.closedAt || order.cancelledAt || order.fiscalReceipt || order.receiptNumber ||
     order.receiptCreatedAt || order.checkboxDelivery || order.prepaymentReceipt || order.prepaymentReceiptId ||

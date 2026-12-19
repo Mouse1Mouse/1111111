@@ -51,7 +51,7 @@ import {
 import { createCheckboxDeliveryAttemptStore } from '../lib/checkbox-delivery-attempt.js';
 import {
   acceptLinkedCheckoutAdvance, checkLinkedCheckoutBeforeWaybill, eligibleLinkedCheckout, holdsLinkedCheckboxReceipt, linkedCheckoutNotice,
-  linkedAdvancePaused, linkedCheckoutPreview, planLinkedCheckout, registerLinkedCheckout
+  linkedAdvancePaused, linkedCheckoutPreview, linkedOpeningMode, planLinkedCheckout, registerLinkedCheckout
 } from '../lib/checkbox-delivery-linked.js';
 import {
   confirmFiscalReceiptCatalog,
@@ -102,11 +102,13 @@ import {
 import { deriveWebhookSecret, parseChatIds, telegramClient } from '../lib/telegram-client.js';
 import { db, indexOrder, read, stateKey, operators, patchState } from '../lib/ops-store.js';
 import { panel, dashboard, warnDuplicate, compactButtons, compactCard } from '../lib/ops-dashboard.js';
+import { readCheckboxShift } from '../lib/delivery-audit.js';
 import { checkboxDeliveryAdvanceId as advanceIdForCard } from '../lib/checkbox-delivery-linked-attempt.js';
 
 const jsonResponse = (statusCode, body) => ({
   statusCode,
-  headers: { 'Content-Type': 'application/json; charset=utf-8' },
+  headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control':'no-store',
+    ...(statusCode === 405 ? { Allow:'POST' } : {}) },
   body: JSON.stringify(body)
 });
 
@@ -1742,9 +1744,9 @@ async function loadFiscalDaySummary(fiscalDay = kyivDay()) {
   return summarizeFiscalDay(orders, fiscalDay);
 }
 
-function fiscalShiftButtons(state) {
+function fiscalShiftButtons(state, live) {
   const rows = [[{ text: '🔄 Оновити стан', callback_data: 'cash_panel:current' }]];
-  if (state.status === FISCAL_SHIFT_STATUSES.CLOSED) {
+  if (state.status === FISCAL_SHIFT_STATUSES.CLOSED && !live?.shiftOpen && !live?.shiftMismatch) {
     rows.push([{ text: '▶️ Підготувати відкриття зміни', callback_data: 'cash_open_prepare:current' }]);
   } else if (state.status === FISCAL_SHIFT_STATUSES.OPENING) {
     rows.push([{ text: '✅ Зміну відкрито в CheckBox', callback_data: 'cash_open_confirm:current' }]);
@@ -1758,12 +1760,16 @@ function fiscalShiftButtons(state) {
   return { inline_keyboard: rows };
 }
 
-async function showFiscalShift(bot, chatId, messageId = null, notice = '') {
-  const state = await loadFiscalShift();
-  const summary = await loadFiscalDaySummary();
-  const text = [notice, formatFiscalShiftHtml(state, summary)].filter(Boolean).join('\n\n');
+async function showFiscalShift(bot, chatId, messageId = null, notice = '', actor) {
+  const [state, summary, live] = await Promise.all([
+    loadFiscalShift(),
+    loadFiscalDaySummary().catch(() => null),
+    actor && isPrivateBankOperator(actor)
+      ? readCheckboxShift().catch(() => ({ shiftUnknown:true })) : null
+  ]);
+  const text = [notice, formatFiscalShiftHtml(state, summary, { live, opening:linkedOpeningMode() })].filter(Boolean).join('\n\n');
   await replaceOrSendMessage(bot, chatId, messageId, text, {
-    reply_markup: fiscalShiftButtons(state)
+    reply_markup: fiscalShiftButtons(state, live)
   });
 }
 
@@ -1782,6 +1788,16 @@ async function showOrder(bot, chatId, id, lambdaEvent, options) {
     order.status === ORDER_STATUSES.READY_FOR_RECEIPT && !holdsManualCheckboxReceipt(order), options);
 }
 
+async function openOperationsPanel(lambdaEvent, options) {
+  try {
+    return await panel({ ...options, store: db(lambdaEvent) });
+  } catch {
+    console.error('ops_panel_unavailable');
+    return options.bot.sendMessage(options.chat,
+      '⚠️ Не вдалося отримати відповідь розділу «Звіт і контроль». Спробуйте /report за хвилину.');
+  }
+}
+
 async function handleMessage(bot, message, lambdaEvent) {
   const chatId = String(message.chat.id);
   const image = selectedImage(message);
@@ -1793,7 +1809,7 @@ async function handleMessage(bot, message, lambdaEvent) {
   const text = cleanText(rawText, 1500);
   if (!text) return;
   if (text === dashboard || /^\/(?:report|issues|all|client|costs?|expenses)(?:\s|$)/u.test(text)) {
-    return panel({ store: db(), bot, chat: chatId, input: text, actor: message });
+    return openOperationsPanel(lambdaEvent, { bot, chat: chatId, input: text, actor: message });
   }
 
   if (/^\/mono_status(?:@\w+)?(?:\s|$)/iu.test(rawText)) {
@@ -1830,7 +1846,7 @@ async function handleMessage(bot, message, lambdaEvent) {
     return;
   }
   if (/^\/cash(?:@\w+)?$/i.test(text) || text === MENU_BUTTONS.CASH) {
-    await showFiscalShift(bot, chatId);
+    await showFiscalShift(bot, chatId, null, '', message);
     return;
   }
   if (/^\/errors(?:@\w+)?$/i.test(text)) {
@@ -1878,7 +1894,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
   }
 
   if (['ops','detail','history','all','lookup','issues','costs','report'].includes(action)) {
-    return panel({ store: db(), bot, chat: chatId, input: callback.data, actor: cardOperator,
+    return openOperationsPanel(lambdaEvent, { bot, chat: chatId, input: callback.data, actor: cardOperator,
       showInstagram: order => sendOrder(bot,chatId,order,false,cardOptions) });
   }
   if (action === 'distinct' || action === 'opcancel') {
@@ -2197,7 +2213,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
   }
 
   if (action === 'cash_panel') {
-    await showFiscalShift(bot, chatId, callback.message?.message_id);
+    await showFiscalShift(bot, chatId, callback.message?.message_id, '', cardOperator);
     return;
   }
 

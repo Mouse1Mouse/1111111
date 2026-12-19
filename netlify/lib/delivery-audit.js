@@ -33,14 +33,14 @@ export async function readCarrier(numbers, env, request = fetch) {
   return map;
 }
 
-export async function readCheckbox(since, env, request = fetch, checkProjects = true) {
+async function checkboxReader(env, request, checkShift, timeoutMs) {
   const license = env.CHECKBOX_LICENSE_KEY?.trim(), pin = env.CHECKBOX_CASHIER_PIN?.trim();
   const expected = env.MIVA_CHECKBOX_DELIVERY_CASH_REGISTER_ID?.trim();
   const fiscal = env.MIVA_CHECKBOX_LINKED_FISCAL_REGISTER?.trim();
   if (!license || !pin || (!expected && !fiscal)) throw new Error('register_config');
   const headers = { 'X-License-Key': license, 'Content-Type': 'application/json',
     'X-Client-Name': 'MIVA Telegram Delivery', 'X-Client-Version': '1.0.0' };
-  const signal = AbortSignal.timeout(9500);
+  const signal = AbortSignal.timeout(timeoutMs);
   const api = async (path, body) => {
     const res = await request('https://api.checkbox.ua/api/v1/' + path, { signal, redirect: 'error',
       headers: { ...headers }, method: body ? 'POST' : 'GET', body: body && JSON.stringify(body) });
@@ -52,17 +52,32 @@ export async function readCheckbox(since, env, request = fetch, checkProjects = 
       (expected && key(reg.id) !== key(expected)) || (fiscal && reg.fiscal_number !== fiscal)) throw new Error('register_identity');
   const health = { register:reg.id, offline:reg.is_active === false || reg.active === false ||
     reg.is_blocked === true || reg.offline_mode === true || reg.stay_offline === true };
-  if (!checkProjects) return { ...health,projects:[] };
+  if (!checkShift) return { health };
   const auth = await api('cashier/signinPinCode', { pin_code: pin });
   if (!/^[\w.-]{16,8192}$/.test(auth?.access_token ?? '')) throw new Error('cashier_auth');
   headers.Authorization = 'Bearer ' + auth.access_token;
   // The device flag is only a hint; overnight closure is normal.
   try {
     const shift = await api('cashier/shift');
-    health.shiftClosed = !shift || shift.status === 'CLOSED';
-    health.shiftMismatch = shift?.status === 'OPENED' && (key(shift.cash_register?.id) !== key(reg.id) ||
+    const sameRegister = key(shift?.cash_register?.id) === key(reg.id);
+    health.shiftClosed = shift === null || (sameRegister && shift?.status === 'CLOSED');
+    health.shiftMismatch = shift?.status === 'OPENED' && (!sameRegister ||
       shift.cash_register?.active === false || !shift.opened_at || kyivDay(shift.opened_at) !== kyivDay());
+    health.shiftOpen = !health.shiftMismatch && shift?.status === 'OPENED' && uuid(shift.id) &&
+      shift.closed_at == null && shift.cash_register?.active === true;
+    health.shiftUnknown = !health.shiftOpen && !health.shiftClosed && !health.shiftMismatch;
   } catch { health.shiftUnknown = true; }
+  return { api, health };
+}
+
+export async function readCheckboxShift(env = process.env, request = fetch) {
+  const { health } = await checkboxReader(env,request,true,4500);
+  return health;
+}
+
+export async function readCheckbox(since, env, request = fetch, checkProjects = true) {
+  const { api, health } = await checkboxReader(env,request,checkProjects,9500);
+  if (!checkProjects) return { ...health,projects:[] };
   const projects = [];
   for (let offset = 0; offset < 1000; offset += 100) {
     const params = new URLSearchParams({ provider: 'novapost', date_from: since, limit: '100', offset: String(offset) });

@@ -212,7 +212,18 @@ export function shouldSendFiscalReminder(state, now = new Date()) {
   return hour === 23 && minute >= 30;
 }
 
-export function formatFiscalShiftHtml(state, summary = emptyFiscalDaySummary()) {
+export function formatFiscalShiftHtml(state, summary = emptyFiscalDaySummary(), { live, opening } = {}) {
+  const modes = {
+    automatic: 'увімкнено для нових ТТН із чеком авансу',
+    night: 'увімкнено, нічна пауза до 00:05 за Києвом',
+    paused: 'автоматичні чеки авансів на паузі',
+    manual: 'вимкнено для ТТН із чеком авансу',
+    unavailable: 'налаштування не підтверджено'
+  };
+  const current = live?.shiftMismatch ? 'перевірте касу й дату зміни'
+    : live?.shiftOpen ? 'відкрита'
+      : live?.shiftClosed ? 'активної зміни немає'
+        : live ? 'не вдалося перевірити' : 'не перевірено';
   const labels = {
     [FISCAL_SHIFT_STATUSES.CLOSED]: 'закрита',
     [FISCAL_SHIFT_STATUSES.OPENING]: 'очікує підтвердження відкриття',
@@ -224,21 +235,25 @@ export function formatFiscalShiftHtml(state, summary = emptyFiscalDaySummary()) 
     '<b>🧾 CheckBox — зміна і Z-звіт</b>',
     '',
     `Каса: <b>${escapeHtml(state.cashId)}</b>`,
-    `Режим: <b>контрольований</b>`,
-    `Стан у боті: <b>${escapeHtml(labels[state.status] || state.status)}</b>`,
+    `Зміна в Checkbox: <b>${current}</b>`,
+    live?.offline ? '⚠️ Є ознака блокування або офлайну каси.' : '',
+    'Автовідкриття ботом: ' + (modes[opening] || modes.unavailable) + '.',
+    'Автозакриття: розклад перевіряйте в Checkbox. Бот його не змінює.',
+    `Ручний облік у боті: <b>${escapeHtml(labels[state.status] || state.status)}</b>`,
     state.openedAt ? `Відкрита: <b>${escapeHtml(state.openedAt)}</b>` : '',
     '',
-    `<b>Підсумок за ${escapeHtml(summary.fiscalDay)}:</b>`,
-    `Чеків: <b>${summary.receiptCount}</b>`,
-    `Загальна сума: <b>${summary.totalAmount.toFixed(2)} грн</b>`,
-    `Monobank: <b>${summary.monobankAmount.toFixed(2)} грн</b>`,
-    `NovaPay: <b>${summary.novaPayAmount.toFixed(2)} грн</b>`,
+    ...(summary ? [
+      `<b>Чеки, записані в картках за ${escapeHtml(summary.fiscalDay)} (Київ):</b>`,
+      `Чеків: <b>${summary.receiptCount}</b>`,
+      `Загальна сума: <b>${summary.totalAmount.toFixed(2)} грн</b>`,
+      `Monobank: <b>${summary.monobankAmount.toFixed(2)} грн</b>`,
+      `NovaPay: <b>${summary.novaPayAmount.toFixed(2)} грн</b>`,
+      'Це не підсумок каси. Автоматичні чеки Delivery можуть не входити в ці суми.'
+    ] : ['Не вдалося завантажити підсумок карток.']),
     '',
     state.lastZReport
       ? `Останній Z-звіт: <b>${escapeHtml(state.lastZReport.number)}</b>`
-      : 'Z-звітів, підтверджених ботом, ще немає.',
-    '',
-    '⚠️ Автоматичне відкриття та закриття зміни CheckBox ще вимкнене. Бот контролює послідовність, не дає дублювати дію та просить підтвердити результат із кабінету.'
+      : 'Номер Z-звіту в боті ще не записано.'
   ].filter(Boolean).join('\n');
 }
 

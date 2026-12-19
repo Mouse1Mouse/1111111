@@ -102,8 +102,8 @@ export async function panel({ store, bot, chat, input, actor, showInstagram }) {
       actor.from?.is_bot !== false || String(actor.from?.id) !== String(chat)) {
     return bot.sendMessage(chat,'Тільки для оператора в приватному чаті.');
   }
-  const [cmd, value] = input.split(/[:\s]+/);
-  if (input === dashboard || cmd === '/report' || cmd === 'report') {
+  const [cmd, value] = input === dashboard ? ['/report'] : input.split(/[:\s]+/);
+  if (cmd === '/report' || cmd === 'report') {
     const day = value || kyivDay();
     if (!validDay(day)) return bot.sendMessage(chat,'Дата: /report РРРР-ММ-ДД');
     return bot.sendMessage(chat,await report(store,await reportRows(store,day),day),
