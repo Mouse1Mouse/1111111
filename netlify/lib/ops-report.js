@@ -2,6 +2,7 @@ import { kyivDay } from './fiscal-shift.js';
 import { change, read } from './ops-store.js';
 import { issue } from './delivery-audit.js';
 import { getCatalogProduct } from './product-catalog.js';
+import { setCostGuide, unitRate } from './set-costs.js';
 
 const short = { '150':'BED-150', '200':'BED-200', euro:'BED-EURO', euro2:'BED-EURO-2', family:'BED-FAMILY' };
 const sum = (items, fn) => items.reduce((total,x) => total + fn(x), 0);
@@ -42,10 +43,14 @@ export async function recordCosts(store, text) {
   return sku + ' з ' + day + ' · ' + amount(fabric + sewing) + ' за одиницю.';
 }
 
-function unitCost(rates, sku, day) {
-  const history = rates[sku] || {};
-  const date = Object.keys(history).filter(d => d <= day).sort().at(-1);
-  return date ? history[date].fabric + history[date].sewing : null;
+export async function costOverview(store) {
+  const guide = setCostGuide((await read(store,'ops/rates'))?.rates,kyivDay());
+  if (!guide) return costHelp;
+  return ['<b>Собівартість нових комплектів</b>',
+    'Тканина: ' + amount(guide.metrePrice) + '/пог. м. У звіті — погоджені суми за комплект.',
+    ...guide.items.map(i => i.name + ' · ' + String(i.metres).replace('.',',') + ' м · ' +
+      amount(i.fabric) + ' + ' + amount(i.sewing) + ' = <b>' + amount(i.fabric+i.sewing) + '</b>'),
+    '',costHelp].join('\n');
 }
 
 export function makeReport(orders, day, rates = {}, expenses, now = Date.now(), incomplete = '') {
@@ -65,9 +70,9 @@ export function makeReport(orders, day, rates = {}, expenses, now = Date.now(), 
       continue;
     }
     for (const part of order.lines) {
-      const rate = unitCost(rates, part.sku, kyivDay(order.createdAt));
+      const rate = unitRate(rates, part.sku, kyivDay(order.createdAt));
       if (rate === null) missing.add(part.sku);
-      else cost += rate * part.quantity;
+      else cost += (rate.fabric + rate.sewing) * part.quantity;
     }
   }
   if (!expenses) missing.add('витрати за день');

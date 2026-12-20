@@ -2,7 +2,7 @@ import { escapeHtml, normalizeUkrainianPhone } from './order-core.js';
 import { kyivDay } from './fiscal-shift.js';
 import { issue } from './delivery-audit.js';
 import { read, recent, history, withState, webKey, stateKey, validId, digest, change, operators } from './ops-store.js';
-import { costHelp, report, recordCosts, validDay } from './ops-report.js';
+import { costOverview, report, recordCosts, validDay } from './ops-report.js';
 
 const h = value => escapeHtml(String(value ?? ''));
 const button = (text, callback_data) => ({ text, callback_data });
@@ -113,7 +113,7 @@ export async function panel({ store, bot, chat, input, actor, showInstagram }) {
         [button('Витрати','costs'),button('Історія клієнта','lookup')],
         ...(process.env.MIVA_MONOBANK_OPERATOR_CHAT_IDS ? [[hubButton]] : [])]));
   }
-  if (cmd === '/costs' || cmd === 'costs') return bot.sendMessage(chat,costHelp);
+  if (cmd === '/costs' || cmd === 'costs') return bot.sendMessage(chat,await costOverview(store));
   if (cmd === '/cost' || cmd === '/expenses') return bot.sendMessage(chat,await recordCosts(store,input));
   if (cmd === '/issues' || cmd === 'issues') {
     const data = await read(store,'ops/problems');

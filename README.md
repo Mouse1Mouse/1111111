@@ -85,8 +85,7 @@ For this deployment, `OPENAI_API_KEY1` is also accepted as a compatibility alias
 - `TELEGRAM_WEBHOOK_SECRET` — optional override; by default a stable secret is derived from the existing bot token without exposing it.
 - `NOVA_POSHTA_API_KEY` — Nova Poshta business API key. Keep it secret and rotate any key that appeared in a screenshot or chat.
 - `NOVA_POSHTA_SENDER_REF`, `NOVA_POSHTA_SENDER_CITY_REF`, `NOVA_POSHTA_SENDER_ADDRESS_REF`, `NOVA_POSHTA_SENDER_CONTACT_REF`, `NOVA_POSHTA_SENDER_PHONE` — optional sender overrides; the first sender profile, address and contact are used when omitted.
-- `NOVA_POSHTA_DEFAULT_WEIGHT_KG` — optional default package weight. When omitted, the bot requires a 1–4 kg button choice or manual weight.
-- `NOVA_POSHTA_DEFAULT_LENGTH_CM`, `NOVA_POSHTA_DEFAULT_WIDTH_CM`, `NOVA_POSHTA_DEFAULT_HEIGHT_CM` — optional package dimensions; defaults are 40×30×20 cm and are always shown before confirmation.
+- Telegram parcel presets: 2 kg, 33×23×10 cm by default; 5 kg, 39×23×21 cm on selection. Operators can override weight and dimensions separately before confirming. Neither preset changes the declared value or COD.
 - `NOVA_POSHTA_CARGO_DESCRIPTION` — optional cargo description; defaults to `Постільна білизна`.
 - `CHECKBOX_CASHIER_PIN` — cashier PIN from CheckBox; store only in Netlify environment variables.
 - `CHECKBOX_LICENSE_KEY` — active CheckBox cash-register license key; store only in Netlify environment variables.

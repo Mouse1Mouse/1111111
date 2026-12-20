@@ -200,6 +200,23 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
 
 test('one Telegram confirmation saves the new waybill, reserves it, then requests one Checkbox project', checkoutFixture);
 
+test('switching to 5 kg changes both seat and gross weight, never COD, label or declared value',()=>checkoutFixture({
+  mode:'linked',advancePaused:true,
+  callback:async({click,outbound,data,waybills})=>{
+    await click('np_pack:5');
+    const preview=JSON.parse(data.get('sessions/42.json').text);
+    assert.deepEqual(outbound,[]);
+    await click('np_create',preview.shipment.linkedCheckout.nonce);
+    assert.deepEqual(outbound,['waybill']);
+    const [payload]=waybills;
+    assert.equal(payload.Weight,'5');
+    assert.deepEqual(payload.OptionsSeat,[{volumetricLength:'39',volumetricWidth:'23',volumetricHeight:'21',weight:'5'}]);
+    assert.equal(payload.Cost,'1750');
+    assert.equal(payload.AfterpaymentOnGoodsCost,'1550.00');
+    assert.equal(payload.InfoRegClientBarcodes,'Synthetic');
+  }
+}));
+
 test('colour code edits only a matching preview and survives the carrier save, not a second order',()=>checkoutFixture({
   mode:'linked',advancePaused:true,
   callback:async({click,type,messages,outbound,data,orderKey,waybills})=>{

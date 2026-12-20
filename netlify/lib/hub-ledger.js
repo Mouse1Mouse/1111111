@@ -1,6 +1,7 @@
 import { read,dayBefore } from './ops-store.js';
 import { kyivDay } from './fiscal-shift.js';
 import { getCatalogProduct } from './product-catalog.js';
+import { setCostGuide, unitRate } from './set-costs.js';
 
 const cents=value=>Math.round(value*100);
 const cost=value=>Number.isSafeInteger(value) && value>=0;
@@ -42,10 +43,8 @@ export async function periodLedger(store,today,days,now) {
       const entry=products.get(sku)||{sku,name:getCatalogProduct(sku)?.name||sku,qty:0,revenue:0,cost:0};
       entry.qty+=l.quantity;
       entry.revenue+=cents(l.unitPrice)*l.quantity;
-      const history=rates?.rates?.[sku]||{};
-      const date=Object.keys(history).filter(d=>d<=kyivDay(order.createdAt)).sort().at(-1);
-      const rate=history[date];
-      if(!cost(rate?.fabric)||!cost(rate?.sewing)){
+      const rate=unitRate(rates?.rates,sku,kyivDay(order.createdAt));
+      if(!rate){
         missing.add(sku);entry.cost=null;
       } else {
         out.fabric+=rate.fabric*l.quantity;
@@ -63,5 +62,5 @@ export async function periodLedger(store,today,days,now) {
   if(missing.size)warnings.push('Бракує собівартості або складу замовлення: '+[...missing].slice(0,8).join(', ')+'.');
   if(!warnings.length)out.profit=out.revenue-out.fabric-out.sewing-out.ads-out.packaging-out.extra;
   return {...out,skipped,missing:missing.size,warnings,delivered:sold.size,refused:refused.size,returns:returns.size,
-    products:[...products.values()].sort((a,b)=>b.qty-a.qty)};
+    setCosts:setCostGuide(rates?.rates,today),products:[...products.values()].sort((a,b)=>b.qty-a.qty)};
 }

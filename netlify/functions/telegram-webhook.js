@@ -73,6 +73,8 @@ import {
   summarizeFiscalDay
 } from '../lib/fiscal-shift.js';
 import {
+  STANDARD_PARCEL,
+  LARGE_PARCEL,
   createNovaPoshtaWaybill,
   downloadNovaPoshtaMarking,
   isNovaPoshtaConfigured,
@@ -927,8 +929,20 @@ function shipmentPreviewHtml(shipment) {
   ].filter((line) => line !== null).join('\n');
 }
 
+const parcelPresets = [STANDARD_PARCEL, LARGE_PARCEL];
+function sameParcel(shipment, pack) {
+  return shipment.weight === pack.weight && ['length','width','height'].every(k =>
+    shipment.dimensions?.[k] === pack.dimensions[k]);
+}
+
 function shipmentPreviewKeyboard(shipment) {
   const rows = [];
+  rows.push(parcelPresets.map(pack => {
+    const { weight, dimensions: { length, width, height } } = pack;
+    const active = sameParcel(shipment, pack);
+    return { text: `${active ? '✓ ' : ''}${weight} кг · ${length}×${width}×${height}`,
+      callback_data: `np_pack:${weight}:${shipment.orderId}` };
+  }));
   if (!shipment.weight) {
     rows.push([
       { text: '1 кг', callback_data: `np_weight:1:${shipment.orderId}` },
@@ -938,11 +952,11 @@ function shipmentPreviewKeyboard(shipment) {
       { text: '3 кг', callback_data: `np_weight:3:${shipment.orderId}` },
       { text: '4 кг', callback_data: `np_weight:4:${shipment.orderId}` }
     ]);
-    rows.push([{ text: '✏️ Інша вага', callback_data: `np_weight:other:${shipment.orderId}` }]);
-  } else {
-    rows.push([{ text: `⚖️ Змінити вагу (${shipment.weight} кг)`, callback_data: `np_weight:other:${shipment.orderId}` }]);
   }
-  rows.push([{ text: '📐 Змінити розмір пакунка', callback_data: `np_dims:${shipment.orderId}` }]);
+  rows.push([
+    { text: '⚖️ Інша вага', callback_data: `np_weight:other:${shipment.orderId}` },
+    { text: '📐 Інші габарити', callback_data: `np_dims:${shipment.orderId}` }
+  ]);
   rows.push([{ text: '🏷 Змінити напис на етикетці', callback_data: `np_description:${shipment.orderId}` }]);
   const nextPayer = shipment.deliveryPayer === 'Sender' ? 'Recipient' : 'Sender';
   rows.push([{
@@ -1988,12 +2002,26 @@ async function handleCallback(bot, callback, lambdaEvent) {
     return;
   }
 
-  if (action === 'np_weight') {
+  if (action === 'np_pack' || action === 'np_weight') {
     const choice = callbackParts[1];
     const session = await getSessionForModes(chatId, ['confirm_nova_poshta_ttn']);
     if (session?.mode !== 'confirm_nova_poshta_ttn' || session.orderId !== id) {
       await bot.sendMessage(chatId, 'Ця підготовка ТТН уже неактуальна. Відкрийте замовлення ще раз.');
       return;
+    }
+    if (action === 'np_pack') {
+      const pack = parcelPresets.find(p => String(p.weight) === choice);
+      if (!pack || callbackParts.length !== 3 || session.shipment?.orderId !== id) {
+        return bot.sendMessage(chatId, 'Оберіть пакунок у поточному перегляді ТТН.');
+      }
+      if (sameParcel(session.shipment, pack)) return;
+      const previewMessageId = callback.message?.message_id;
+      return sendShipmentPreview(bot, chatId, {
+        ...session, previewMessageId,
+        shipment: { ...session.shipment, ...pack },
+        shipmentOptions: { ...session.shipmentOptions, weight: pack.weight, ...pack.dimensions },
+        updatedAt: new Date().toISOString()
+      }, previewMessageId);
     }
     if (choice === 'other') {
       await saveSession(chatId, {

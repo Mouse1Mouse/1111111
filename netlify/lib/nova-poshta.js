@@ -4,7 +4,11 @@ const API_ENDPOINT = 'https://api.novaposhta.ua/v2.0/json/';
 const MARKING_ENDPOINT = 'https://my.novaposhta.ua/orders';
 export const STANDARD_PARCEL = Object.freeze({
   weight: 2,
-  dimensions: Object.freeze({ length: 44, width: 34, height: 5 })
+  dimensions: Object.freeze({ length: 33, width: 23, height: 10 })
+});
+export const LARGE_PARCEL = Object.freeze({
+  weight: 5,
+  dimensions: Object.freeze({ length: 39, width: 23, height: 21 })
 });
 let apiQueue = Promise.resolve();
 // Only these directory methods are safe to repeat after an uncertain network

@@ -8,6 +8,7 @@ type LedgerData={
   revenue:number;profit:number|null;delivered:number;refused:number;returns:number
   fabric:number;sewing:number;ads:number;packaging:number;extra:number
   skipped:string[];missing:number;warnings:string[]
+  setCosts?:{metrePrice:number;items:{name:string;metres:number;fabric:number;sewing:number}[]}|null
   products:{name:string;sku:string;qty:number;cost:number|null;revenue:number}[]
 }
 export const pending=(r:Row)=>!r.site && r.cod>0 && !!r.ttn && !r.final && !r.received && !r.refused &&
@@ -55,6 +56,14 @@ export function Ledger({days,token,rows}:{days:number;token:string;rows:Row[]}){
       {info.warnings.length>0&&<div className="alert"><b>Результат не пораховано</b>
         {info.warnings.map(x=><div key={x}>{x}</div>)}</div>}
       <small>За першою підтвердженою видачею в боті, незалежно від дати замовлення. Не банківська виписка. Відмови та повернення можуть стосуватися однієї ТТН.</small>
+      {info.setCosts&&<details>
+        <summary>Собівартість комплектів</summary>
+        <p>Тканина — {show(info.setCosts.metrePrice)} за погонний метр. Для нових замовлень діють затверджені суми за комплект.</p>
+        {info.setCosts.items.map(i=><div key={i.name} className="row spread fact">
+          <div>{i.name} · {i.metres.toLocaleString('uk-UA')} м<small>Тканина {show(i.fabric)} + пошиття {show(i.sewing)}</small></div>
+          <b>{show(i.fabric+i.sewing)}</b>
+        </div>)}
+      </details>}
       <details>
         <summary>Витрати й собівартість · як заповнити</summary>
         <p>У приватному чаті бота надішліть <b>/costs</b>. Вкажіть фактичні суми у гривнях. Повторна команда за ту саму дату замінює попередні дані.</p>

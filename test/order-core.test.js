@@ -103,7 +103,7 @@ test('parses Ukrainian money formats and calculates the NovaPay balance', () => 
 test('uses the MIVA standard parcel dimensions by default', () => {
   assert.deepEqual(STANDARD_PARCEL, {
     weight: 2,
-    dimensions: { length: 44, width: 34, height: 5 }
+    dimensions: { length: 33, width: 23, height: 10 }
   });
 });
 

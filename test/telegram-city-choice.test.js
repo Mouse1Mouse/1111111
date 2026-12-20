@@ -110,6 +110,16 @@ test('Telegram city choice carries the selected settlement into a TTN preview', 
     assert.equal(previewSession.shipmentOptions.recipientSettlementRef, 'netishyn-settlement-ref');
     assert.equal(previewSession.shipment.recipientCityName, 'Нетішин');
     assert.equal(previewSession.shipment.warehouseNumber, '1');
+    assert.equal(previewSession.shipment.weight, 2);
+    assert.deepEqual(previewSession.shipment.dimensions, { length: 33, width: 23, height: 10 });
+    const buttons = telegramRequests.at(-1).payload.reply_markup.inline_keyboard.flat();
+    assert.ok(buttons.some(b=>b.callback_data==='np_pack:5:'+orderId && b.text.includes('39×23×21')));
+    const {weight,dimensions,...details}=previewSession.shipment;
+    await handler(event('np_pack:5:'+orderId));
+    const large=JSON.parse(storage.get('sessions/42.json')).shipment;
+    assert.deepEqual(large,{...details,weight:5,dimensions:{length:39,width:23,height:21}});
+    await handler(event('np_pack:2:'+orderId));
+    assert.deepEqual(JSON.parse(storage.get('sessions/42.json')).shipment,{...details,weight,dimensions});
     assert.ok(telegramRequests.some(({ payload }) => payload.reply_markup?.inline_keyboard?.flat()
       .some((button) => button.callback_data === `np_create:${orderId}`)));
     assert.ok(npRequests.every(({ calledMethod }) => calledMethod !== 'save'));
