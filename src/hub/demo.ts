@@ -24,5 +24,9 @@ export function sample(){
         warning:carrier==='refused'?'Відмова від посилки. Перевірте повернення й аванс.':''})
     }
   }
+  Object.assign(rows[0],{project:'missing',issued:new Date(Date.now()-3600000).toISOString()})
+  Object.assign(rows[6],{carrier:'deleted',color:rows[0].color,items:rows[0].items,
+    total:rows[0].total,cod:rows[0].cod,phone:rows[0].phone,name:rows[0].name,created:rows[0].created,
+    city:rows[0].city,branch:rows[0].branch,first:'',project:''})
   return {today,checked,health:'',rows,missing:0}
 }

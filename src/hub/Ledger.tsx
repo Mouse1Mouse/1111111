@@ -3,11 +3,13 @@ import { ArrowUpRight, CreditCard, PackageCheck, AlertCircle } from 'lucide-reac
 import { api, money, total, status, demo, type Row } from './data'
 import { Card } from './Shell'
 import { CopyText } from './Orders'
+import { Sales, type SalesData } from './Sales'
 
 type LedgerData={
   revenue:number;profit:number|null;delivered:number;refused:number;returns:number
   fabric:number;sewing:number;ads:number;packaging:number;extra:number
   skipped:string[];missing:number;warnings:string[]
+  sales?:SalesData
   setCosts?:{metrePrice:number;items:{name:string;metres:number;fabric:number;sewing:number}[]
     included?:{nonFabric:number;components:{name:string;amount:number}[];listed:number;difference:number}}|null
   products:{name:string;sku:string;qty:number;cost:number|null;revenue:number}[]
@@ -19,16 +21,23 @@ export function Morning({rows,issues,go}:{rows:Row[];issues:number;go:(p:number,
   return <Card className="morning">
     <button onClick={()=>go(1,-2)}><CreditCard/><span>Очікуємо післяплату<strong>{money(total(due,'cod'))}</strong><small>{due.length} ТТН · за період</small></span><ArrowUpRight/></button>
     <button onClick={()=>go(1,3)}><PackageCheck/><span>Видано товару<strong>{money(total(received))}</strong><small>Із замовлень періоду</small></span><ArrowUpRight/></button>
-    <button onClick={()=>go(4)}><AlertCircle/><span>Потребують уваги<strong>{issues}</strong><small>Усі поточні зауваження</small></span><ArrowUpRight/></button>
+    <button onClick={()=>go(4)}><AlertCircle/><span>Потребують уваги<strong>{issues}</strong><small>У завантажених картках · контроль за 30 днів →</small></span><ArrowUpRight/></button>
   </Card>
 }
 
 function example(rows:Row[],days:number):LedgerData{
   const sold=rows.filter(r=>status(r)===3),qty=sold.length
-  const sales=Math.round(total(sold)*100),fabric=qty*73000,sewing=qty*21000
+  const demoFabric=new Map([[1650,45000],[1750,53500],[1800,57000],[1850,59500],[1950,73000]])
+  const fabricCost=(items:Row[])=>items.reduce((sum,r)=>sum+demoFabric.get(r.total)!,0)
+  const sales=Math.round(total(sold)*100),fabric=fabricCost(sold),sewing=qty*55000
+  const summarize=(key:(r:Row)=>string)=>[...new Set(sold.map(key))].map(name=>{
+    const items=sold.filter(r=>key(r)===name)
+    return {name,qty:items.length,revenue:Math.round(total(items)*100),cost:fabricCost(items)+items.length*55000}
+  })
   const ads=days*35000,packaging=0,extra=days*1500
   return {delivered:qty,refused:rows.filter(r=>r.carrier==='refused').length,returns:rows.filter(r=>status(r)===6).length,
     revenue:sales,profit:sales-fabric-sewing-ads-packaging-extra,fabric,sewing,ads,packaging,extra,
+    sales:{colors:summarize(r=>r.color),sizes:summarize(r=>r.items.split(' · ')[1]),unresolved:0,inferred:0},
     skipped:[],missing:0,warnings:[],products:qty?[{sku:'DEMO',name:'Постільні комплекти',qty,revenue:sales,cost:fabric+sewing}]:[]}
 }
 
@@ -82,6 +91,7 @@ export function Ledger({days,token,rows}:{days:number;token:string;rows:Row[]}){
         {!!info.skipped.length&&<p>Дні без витрат: {info.skipped.join(', ')}</p>}
       </details>
     </Card>
+    {info.sales&&<Sales sales={info.sales}/>}
     {info.products.length>0&&<Card className="report ledger">
       <h2>Видані товари</h2>
       <small>Різниця між сумою продажу і собівартістю, до реклами й інших витрат.</small>

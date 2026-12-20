@@ -3,7 +3,7 @@ import { Printer, Pencil } from 'lucide-react'
 import { api, date, demo, type Row } from './data'
 import { CopyText } from './Orders'
 
-export const printable=(row:Row)=>!!row.ttn&&!row.site&&!row.cancelled
+export const printable=(row:Row)=>!!row.ttn&&!row.site&&!row.cancelled&&row.carrier!=='deleted'
 export function Print({token,rows}:{token:string;rows:Row[]}){
   const [pending,setPending]=useState(false),[error,setError]=useState('')
   const [format,setFormat]=useState('zebra'),[url,setUrl]=useState('')

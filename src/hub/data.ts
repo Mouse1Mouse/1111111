@@ -5,7 +5,7 @@ export type Row = {
   first:string; final:string; checked:string; warning:string
   issued?:string; shipped?:string; pickup?:boolean; pickupSince?:string; received?:string; refused?:string; returned?:string
   editable?:boolean; updated?:string; cancelledAt?:string; carrierAt?:string; checkboxAt?:string
-  trackingMiss?:boolean; label?:string
+  trackingMiss?:boolean; label?:string; linked?:boolean; smsFailed?:boolean
 }
 type Tracking={asOf:string;missing:number;updates:{id:string;ttn:string;carrier:string;pickup:boolean}[]}
 export type Session = {token:string; expires:number}
@@ -40,7 +40,7 @@ export const digits = (s:string) => s.replace(/\D/g,'')
 export const customer = (r:Row) => digits(r.phone).slice(-9) || r.id
 export const initials = (name:string) => name.trim().split(/\s+/).slice(0,2).map(s=>s[0]).join('').toUpperCase() || 'М'
 export const states = ['Нові','ТТН створено','У дорозі','Отримано','Відмова','Скасовано','Повернення','Уточнюється','На пошті','ТТН видалено','ТТН не знайдено']
-export const status = (r:Row) => r.cancelled ? 5 : r.project==='returned' ? 6 : r.pickup && r.carrier==='transit' ? 8 :
+export const status = (r:Row) => r.cancelled ? 5 : r.project==='returned'||r.returned ? 6 : r.pickup && r.carrier==='transit' ? 8 :
   ({received:3,refused:4,transit:2,prepared:1,unavailable:7,unknown:7,deleted:9,not_found:10} as Record<string,number>)[r.carrier] ?? (r.ttn ? 1 : 0)
 export function matches(r:Row,term:string) {
   const raw = term.trim().toLowerCase()

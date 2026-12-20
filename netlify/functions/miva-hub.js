@@ -24,6 +24,7 @@ async function card(store, id) {
   if (!o || o.id !== id || !o.createdAt) return null;
   const ops = s || {};
   const cancelled = !!o.cancelledAt || o.status === 'cancelled';
+  const info=summary(o);
   return {
     id, day:kyivDay(o.createdAt), created:o.createdAt, site:o.source === 'site', cancelled,
     number:field(o.customerOrderNumber), name:field(o.customerName), phone:field(o.phone,25),
@@ -33,7 +34,8 @@ async function card(store, id) {
     total:o.totalAmount, advance:o.prepaymentAmount, cod:o.codAmount,
     payment:o.source === 'site' ? field(o.status) : '', carrier:field(ops.carrier),
     project:field(ops.project), first:receipt(ops.advance), final:receipt(ops.final),
-    checked:ops.checkedAt || '', warning:cancelled ? '' : issue({...summary(o),ops}),
+    checked:ops.checkedAt || '', warning:cancelled ? '' : issue({...info,ops}),
+    linked:!!info.linked, smsFailed:!!ops.smsFailed,
     editable:o.source==='instagram' && !cancelled && !o.ttn && !o.receiptNumber && !o.fiscalReceipt && !['closed','receipt_done'].includes(o.status),
     updated:o.updatedAt, issued:o.novaPoshtaCreatedAt, shipped:ops.shippedDay,
     pickup:!!ops.pickup, pickupSince:ops.pickupSince, received:ops.receivedAt,
@@ -95,7 +97,9 @@ export async function serveHub(event, env, getStore, now = Date.now()) {
       read(store,'ops/shipments')]);
     const {updates,include,asOf,missing}=await trackShipments(shipments,orders,state,env,now);
     const start = dayBefore(today,days-1);
-    const all = [...orders.filter(o => kyivDay(o.createdAt) >= start).map(o => o.id),...Object.keys(state?.entries || {}),...(state?.pickup||[]),...include];
+    const flags=updates.filter(u=>['deleted','not_found','refused','received'].includes(u.carrier));
+    const all = [...orders.filter(o => kyivDay(o.createdAt) >= start).map(o => o.id),...Object.keys(state?.entries || {}),...(state?.pickup||[]),...include,
+      ...flags.map(u=>u.id)];
     return response(200,{today,ids:[...new Set(all.filter(validId))],checked:state?.lastCheck || '',health:state?.health || '',
       tracking:{updates,asOf,missing},
       cash:state?.cash || 'unknown'});

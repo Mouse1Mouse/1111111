@@ -111,7 +111,11 @@ button.metric:hover { box-shadow:0 5px 16px #163c3117; border-color:#89ae9b }
 .s3 { background:#e2f2e7; color:#1e6347 }
 .s4,.s6,.alert { background:#fcece6; color:#8f442e }
 .s5,.s7 { background:#f2eee9; color:#6b625a }
-.reason { grid-column:1/-1; color:#c46c46; font-size:13px }
+.reason { grid-column:1/-1; color:#9c4a24; font-size:13px; white-space:pre-line; overflow-wrap:anywhere }
+.dark .reason { color:#f0b397 }
+.issue-tabs { display:flex; flex-wrap:wrap; gap:7px }
+.issue-tabs button { padding:8px 12px; font-size:13px; background:var(--white); border:1px solid var(--line); border-radius:12px }
+.issue-tabs button[aria-pressed=true] { background:var(--green); color:var(--white) }
 .warn { color:#bb6439; flex:none }
 .alert { border-radius:12px; padding:14px; white-space:pre-line }
 .more { border-top:1px solid var(--line); width:100%; padding:16px; color:var(--green) }
@@ -230,6 +234,15 @@ dialog::backdrop { background:#0a201d55; backdrop-filter:blur(3px) }
 .ledger,.fact { overflow-wrap:anywhere }
 .ledger details { padding-top:14px; border-top:1px solid var(--line) }
 .ledger summary { cursor:pointer; font-weight:600; color:var(--green) }
+.sale { display:grid; gap:4px; font-size:14px }
+.sale .row { gap:3px 12px }
+.sale strong { color:var(--green); font-size:13px }
+.sale b:last-child { color:var(--sub); font-size:13px }
+.meter { overflow:hidden; background:var(--pale); border-radius:5px; height:6px; margin:3px 0 }
+.meter div { height:100%; background:var(--green); border-radius:inherit }
+.meter .negative { background:#ce775c }
+.sales select { font-size:13px }
+.sales label { margin-left:auto }
 .ledger details small { margin-top:9px }
 .print { gap:8px }
 .print select,.print button { font-size:13px; padding:10px }

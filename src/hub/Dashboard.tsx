@@ -3,6 +3,7 @@ import { LayoutDashboard, ShoppingBag, UsersRound, BarChart3, ShieldAlert,
   Search, RefreshCw, LogOut, Monitor, Moon, Sun, ArrowRight, Loader2, CalendarDays } from 'lucide-react'
 import { Header, Main, Input, Card } from './Shell'
 import { Overview } from './Overview'
+import { checks, review, type Check } from './control'
 import { Print } from './Actions'
 import { Ledger, Morning, pending } from './Ledger'
 import { Details, Modal, List, CopyText } from './Orders'
@@ -17,6 +18,7 @@ type Dialog={kind:'card'|'history';row:Row}|{kind:'pair'}
 export function Dashboard({token,telegram,logout}:Props){
   const [page,setPage]=useState(0),[days,setDays]=useState(7),[refresh,setRefresh]=useState(0)
   const [query,setQuery]=useState(''),[filter,setFilter]=useState(-1),[source,setSource]=useState('all')
+  const [check,setCheck]=useState<Check|null>(null)
   const [dark,setDark]=useState(false),[modal,setModal]=useState<Dialog|null>(null)
   const [data,setData]=useState<Snapshot|null>(null),[error,setError]=useState('')
   const [busy,setBusy]=useState(true)
@@ -42,7 +44,7 @@ export function Dashboard({token,telegram,logout}:Props){
     load().catch(()=>{if(active)setProgress('Архів неповний. Натисніть «Оновити дані».')})
     return ()=>{active=false}
   },[token,all,data])
-  const windowSize=days===30?30:7
+  const windowSize=days===30||page===4?30:7
   useEffect(()=>{
     let live=true
     setBusy(true);setError('');setData(null)
@@ -65,7 +67,7 @@ export function Dashboard({token,telegram,logout}:Props){
   },[modal])
   function go(p:number,s=-1){
     setAll(false);select(undefined)
-    setPage(p);setFilter(s);setSource('all');setQuery('');window.scrollTo(0,0)
+    setPage(p);setCheck(null);setFilter(s);setSource('all');setQuery('');window.scrollTo(0,0)
   }
   const today=data?.today||day(),start=shift(today,1-days)
   function latest(row:Row){
@@ -73,23 +75,20 @@ export function Dashboard({token,telegram,logout}:Props){
     return hit && hit.ttn===row.ttn && !row.cancelled ? hit : row
   }
   function tracked(next:Row){
-    setVerified(v=>new Map(v).set(next.id,next))
+    setVerified(v=>new Map(v).set(next.id,{...next,warning:''}))
     setModal(m=>m?.kind==='card'&&m.row.id===next.id&&m.row.ttn===next.ttn?{kind:'card',row:next}:m)
   }
-  const liveRows=(data?.rows||[]).map(latest)
-  const issues=liveRows.flatMap(r=>{
-    if(r.warning)return [r]
-    if(!r.cancelled&&r.pickup&&r.pickupSince&&Date.now()-Date.parse(r.pickupSince)>=72*3600000)
-      return [{...r,warning:'На пошті понад три доби за даними бота. Перевірте, чи забрали посилку.'}]
-    return []
-  })
+  const liveRows=review((data?.rows||[]).map(latest))
+  const issues=liveRows.filter(r=>r.checks.length)
+  const visibleIssues=check?issues.filter(r=>r.checks.includes(check)):issues
+  const currentCard=(r:Row)=>liveRows.find(x=>x.id===r.id&&x.ttn===r.ttn)??review([latest(r)])[0]
   const deliveryView=page===1 && !all && (filter===2||filter===8)
-  const shipping=liveRows.filter(r=>recentShipment(r,today))
+  const shipping:Row[]=liveRows.filter(r=>recentShipment(r,today))
   for(const r of verified.values()){
     if(r.carrier==='transit' && !liveRows.some(x=>x.id===r.id) && recentShipment(r,today))shipping.push(r)
   }
   const searchTtn=page===1 && !all && filter<0 && /^\d{4,14}$/.test(query.trim())
-  const rows=page===4 ? issues : all ? archive?.map(latest)||liveRows : deliveryView ? shipping :
+  const rows=page===4 ? visibleIssues : all ? (archive?review(archive.map(latest)):liveRows) : deliveryView ? shipping :
     liveRows.filter(r=>(r.day>=start && r.day<=today) || (searchTtn && r.ttn.includes(query.trim())))
   const filtered=rows.filter(r=>matches(r,query) && (filter===-2 ? pending(r) : filter<0||filter===status(r)) &&
     (source==='all'||r.site===(source==='site')))
@@ -99,7 +98,7 @@ export function Dashboard({token,telegram,logout}:Props){
     if(!clients.has(c))clients.set(c,[])
     clients.get(c)!.push(r)
   }
-  const open=(row:Row)=>setModal({kind:'card',row:latest(row)})
+  const open=(row:Row)=>setModal({kind:'card',row})
   const stale=!data?.checked || Date.now()-Date.parse(data.checked)>3600000
   return <div className={dark?'app dark':'app'}>
     <aside>
@@ -136,7 +135,7 @@ export function Dashboard({token,telegram,logout}:Props){
       <Main>
         <div className="title row spread">
           <div><h1>{page===0?'Огляд замовлень':pages[page]}</h1>
-            <small>{demo?'Вигадані дані · ':''}{page===4?'Усі поточні зауваження':all?'Уся історія':deliveryView?'Відправлення за 30 днів':date(start)+' — '+date(today)} · Київ</small>
+            <small>{demo?'Вигадані дані · ':''}{page===4?'Картки за 30 днів і відкриті зауваження':all?'Уся історія':deliveryView?'Відправлення за 30 днів':date(start)+' — '+date(today)} · Київ</small>
           </div>
           {page!==4&&!deliveryView&&<div className="period">{[1,7,30].map((n,i)=><button key={n} aria-pressed={!all&&days===n}
             onClick={()=>{setDays(n);setAll(false);select(undefined)}}>
@@ -159,10 +158,19 @@ export function Dashboard({token,telegram,logout}:Props){
           </div>}
           {(data.health||stale) && <div className="alert">{data.health} {stale?'Немає свіжої планової перевірки бота.':''}</div>}
           {all&&progress&&<small role="status">{progress}</small>}
-          {page===4&&<Card className="report row spread"><div><h2>Каса Checkbox</h2>
+          {page===4&&<><Card className="report row spread"><div><h2>Каса Checkbox</h2>
             <small>Остання перевірка · {date(data.checked,true)} · Київ</small></div>
             <b>{demo?'Зміна відкрита · демо':stale?'Дані застаріли':cashText[data.cash||'']||'Стан не підтверджено'}</b>
-            <small>Поточний стан у боті: /cash</small></Card>}
+            <small>Поточний стан у боті: /cash</small></Card>
+            <div className="issue-tabs">
+              <button aria-pressed={!check} onClick={()=>setCheck(null)}>Усі · {issues.length}</button>
+              {(Object.keys(checks) as Check[]).map(k=>{
+                const count=issues.filter(r=>r.checks.includes(k)).length
+                return count||check===k?<button key={k} aria-pressed={check===k} onClick={()=>setCheck(k)}>{checks[k]} · {count}</button>:null
+              })}
+            </div>
+            {check==='duplicate'&&<small>Одна ТТН або той самий телефон, сума й колір чи опис за 30 хв. Картки не об’єднано.</small>}
+          </>}
           {page===0 && <><Morning rows={rows} issues={issues.length} go={go}/>
             <Overview days={days} today={today} rows={rows} choose={s=>go(1,s)}/></>}
           {page===3 ? <><Ledger days={days} token={token} rows={rows}/><Finance rows={rows} token={token} today={today}/></>:
@@ -195,7 +203,8 @@ export function Dashboard({token,telegram,logout}:Props){
       </Main>
     </div>
     {modal && <Modal title={modal.kind==='pair'?'Підключити браузер':modal.kind==='card'?'Картка замовлення':'Історія клієнта'} close={()=>setModal(null)}>
-      {modal.kind==='card'?<Details r={modal.row} token={token} tracked={tracked} history={()=>setModal({kind:'history',row:modal.row})}/>:
+      {modal.kind==='card'?<Details r={rows.find(r=>r.id===modal.row.id&&r.ttn===modal.row.ttn)??currentCard(modal.row)}
+        token={token} tracked={tracked} history={()=>setModal({kind:'history',row:modal.row})}/>:
         modal.kind==='history'?<History token={token} row={modal.row} rows={data?.rows||[]} tracking={data?.tracking} open={open}/>:<Pair token={token}/>}
     </Modal>}
   </div>
