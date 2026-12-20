@@ -1785,7 +1785,7 @@ async function showOrder(bot, chatId, id, lambdaEvent, options) {
     return;
   }
   await sendOrder(bot, chatId, order,
-    order.status === ORDER_STATUSES.READY_FOR_RECEIPT && !holdsManualCheckboxReceipt(order), options);
+    order.status === ORDER_STATUSES.READY_FOR_RECEIPT && !holdsManualCheckboxReceipt(order), { ...options, lambdaEvent });
 }
 
 async function openOperationsPanel(lambdaEvent, options) {
@@ -1837,6 +1837,13 @@ async function handleMessage(bot, message, lambdaEvent) {
     return;
   }
 
+  const hubOrder = /^\/start(?:@\w+)? draft_(MIVA-IG-\d{6}-[A-Z0-9]{6})$/.exec(text);
+  if (hubOrder) {
+    if (!isPrivateBankOperator(message) || !operators().includes(chatId)) return;
+    return showOrder(bot, chatId, hubOrder[1], lambdaEvent, {
+      pilot: true, bankCard: monobankCardOperator(message)
+    });
+  }
   if (/^\/start(?:@\w+)?$/i.test(text) || /^\/help(?:@\w+)?$/i.test(text) || text === MENU_BUTTONS.HELP) {
     await sendMainMenu(bot, chatId);
     return;

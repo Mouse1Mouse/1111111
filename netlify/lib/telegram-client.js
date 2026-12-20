@@ -61,6 +61,7 @@ export function telegramClient(token) {
   }
 
   return {
+    getMe: () => call('getMe', {}),
     sendMessage(chatId, text, options = {}) {
       return call('sendMessage', {
         chat_id: chatId,

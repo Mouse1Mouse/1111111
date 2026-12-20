@@ -3,10 +3,14 @@ import { LayoutDashboard, ShoppingBag, UsersRound, BarChart3, ShieldAlert,
   Search, RefreshCw, LogOut, Monitor, Moon, Sun, ArrowRight, Loader2, CalendarDays } from 'lucide-react'
 import { Header, Main, Input, Card } from './Shell'
 import { Overview } from './Overview'
+import { Print } from './Actions'
+import { Ledger, Morning, pending } from './Ledger'
 import { Details, Modal, List, CopyText } from './Orders'
 import { api, cards, customer, date, day, demo, matches, money, shift, snapshot, status, states, total, type Row, type Snapshot } from './data'
 
 const pages=['Огляд','Замовлення','Клієнти','Фінанси','Контроль']
+const cashText:Record<string,string>={opened:'Зміна відкрита',closed:'Зміна закрита',offline:'Каса офлайн або заблокована',
+  mismatch:'Зміна не відповідає касі або даті',unchecked:'Без перевірки зміни в цьому циклі'}
 const icons=[LayoutDashboard,ShoppingBag,UsersRound,BarChart3,ShieldAlert]
 type Props={token:string;telegram:boolean;logout:(reason?:string)=>void}
 type Dialog={kind:'card'|'history';row:Row}|{kind:'pair'}
@@ -16,10 +20,32 @@ export function Dashboard({token,telegram,logout}:Props){
   const [dark,setDark]=useState(false),[modal,setModal]=useState<Dialog|null>(null)
   const [data,setData]=useState<Snapshot|null>(null),[error,setError]=useState('')
   const [busy,setBusy]=useState(true)
+  const [all,setAll]=useState(false),[archive,setArchive]=useState<Row[]|null>(null)
+  const [progress,setProgress]=useState(''),[selection,select]=useState<Row[]|undefined>()
+  useEffect(()=>{
+    if(!all||!data||demo)return
+    let active=true
+    async function load(){
+      setProgress('Відкриваю архів…')
+      const {ids}=await api<{ids:string[]}>('archive',{token})
+      const known=new Set(data!.rows.map(r=>r.id))
+      const rest=ids.filter(id=>!known.has(id))
+      const result=await cards(token,rest,()=>active,(loaded,n)=>{
+        setArchive([...data!.rows,...loaded])
+        setProgress('Пошук в архіві · '+n+' / '+rest.length)
+      })
+      if(!active)return
+      setArchive([...data!.rows,...result].sort((a,b)=>b.created.localeCompare(a.created)))
+      setProgress(result.length===rest.length?'':'Не завантажено карток: '+(rest.length-result.length))
+    }
+    load().catch(()=>{if(active)setProgress('Архів неповний. Натисніть «Оновити дані».')})
+    return ()=>{active=false}
+  },[token,all,data])
   const windowSize=days===30?30:7
   useEffect(()=>{
     let live=true
     setBusy(true);setError('');setData(null)
+    setArchive(null);select(undefined)
     snapshot(token,windowSize,()=>live).then(info=>{if(live)setData(info)}).catch(e=>{
       if(!live)return
       if(e.message==='auth') logout('Сесія завершена. Відкрийте кабінет заново.')
@@ -37,12 +63,18 @@ export function Dashboard({token,telegram,logout}:Props){
     return ()=>window.removeEventListener('keydown',key)
   },[modal])
   function go(p:number,s=-1){
+    setAll(false);select(undefined)
     setPage(p);setFilter(s);setSource('all');setQuery('');window.scrollTo(0,0)
   }
   const today=data?.today||day(),start=shift(today,1-days)
-  const issues=data?.rows.filter(r=>r.warning)||[]
-  const rows=(page===4 ? issues : data?.rows.filter(r=>r.day>=start && r.day<=today)||[])
-  const filtered=rows.filter(r=>matches(r,query) && (filter<0||filter===status(r)) &&
+  const issues=(data?.rows||[]).flatMap(r=>{
+    if(r.warning)return [r]
+    if(!r.cancelled&&r.pickup&&r.pickupSince&&Date.now()-Date.parse(r.pickupSince)>=72*3600000)
+      return [{...r,warning:'На пошті понад три доби за даними бота. Перевірте, чи забрали посилку.'}]
+    return []
+  })
+  const rows=page===4 ? issues : all ? archive||data?.rows||[] : data?.rows.filter(r=>r.day>=start && r.day<=today)||[]
+  const filtered=rows.filter(r=>matches(r,query) && (filter===-2 ? pending(r) : filter<0||filter===status(r)) &&
     (source==='all'||r.site===(source==='site')))
   const clients=new Map<string,Row[]>()
   for(const r of filtered){
@@ -87,17 +119,26 @@ export function Dashboard({token,telegram,logout}:Props){
       <Main>
         <div className="title row spread">
           <div><h1>{page===0?'Огляд замовлень':pages[page]}</h1>
-            <small>{demo?'Вигадані дані · ':''}{page===4?'Усі поточні зауваження':date(start)+' — '+date(today)} · Київ</small>
+            <small>{demo?'Вигадані дані · ':''}{page===4?'Усі поточні зауваження':all?'Уся історія':date(start)+' — '+date(today)} · Київ</small>
           </div>
-          {page!==4&&<div className="period">{[1,7,30].map((n,i)=><button key={n} aria-pressed={days===n} onClick={()=>setDays(n)}>
-            {['Сьогодні','7 днів','30 днів'][i]}</button>)}</div>}
+          {page!==4&&<div className="period">{[1,7,30].map((n,i)=><button key={n} aria-pressed={!all&&days===n}
+            onClick={()=>{setDays(n);setAll(false);select(undefined)}}>
+            {['Сьогодні','7 днів','30 днів'][i]}</button>)}
+            {(page===1||page===2)&&<button aria-pressed={all} onClick={()=>{setAll(true);select(undefined)}}>Архів</button>}
+          </div>}
         </div>
         {busy?<Card><div className="empty"><Loader2 className="spin"/>Завантажую картки…</div></Card>:
         error?<div className="alert">{error} <button className="link" onClick={()=>setRefresh(x=>x+1)}>Повторити</button></div>:data&&<>
           {data.missing>0 && <div className="alert">Не вдалося прочитати карток: {data.missing}. Суми неповні.</div>}
           {(data.health||stale) && <div className="alert">{data.health} {stale?'Немає свіжої перевірки статусів доставки.':''}</div>}
-          {page===0 && <Overview days={days} today={today} rows={rows} choose={s=>go(1,s)}/>}
-          {page===3 ? <Finance rows={rows} token={token} today={today}/>:
+          {all&&progress&&<small role="status">{progress}</small>}
+          {page===4&&<Card className="report row spread"><div><h2>Каса Checkbox</h2>
+            <small>Остання перевірка · {date(data.checked,true)} · Київ</small></div>
+            <b>{demo?'Зміна відкрита · демо':stale?'Дані застаріли':cashText[data.cash||'']||'Стан не підтверджено'}</b>
+            <small>Поточний стан у боті: /cash</small></Card>}
+          {page===0 && <><Morning rows={rows} issues={issues.length} go={go}/>
+            <Overview days={days} today={today} rows={rows} choose={s=>go(1,s)}/></>}
+          {page===3 ? <><Ledger days={days} token={token} rows={rows}/><Finance rows={rows} token={token} today={today}/></>:
           <Card className="list">
             <div className="row spread listtop">
               <h2>{['Останні замовлення','Усі замовлення','Клієнти за період','', 'Потребують уваги'][page]}
@@ -108,20 +149,26 @@ export function Dashboard({token,telegram,logout}:Props){
                   <option value="all">Усі канали</option><option value="ig">Instagram</option><option value="site">Сайт</option>
                 </select>
                 <select aria-label="Стан" value={filter} onChange={e=>setFilter(Number(e.target.value))}>
-                  <option value={-1}>Усі стани</option>{states.map((s,i)=><option key={s} value={i}>{s}</option>)}
+                  <option value={-1}>Усі стани</option><option value={-2}>Очікуємо післяплату</option>{states.map((s,i)=><option key={s} value={i}>{s}</option>)}
                 </select>
               </div>}
             </div>
+            {page===1 && <div className="bulk row spread">
+              <button className="link" onClick={()=>select(selection?undefined:[])}>{selection?'Скасувати вибір':'Друк ТТН'}</button>
+              {selection?<><small>Виберіть до 6 карток із ТТН</small><Print token={token} rows={selection}/></>:
+              !all&&<button className="link" onClick={()=>setAll(true)}>Шукати за весь час →</button>}
+            </div>}
             {page===4 && !issues.length?<div className="empty">У доступних картках немає зауважень.</div>:
             <List rows={page===0?filtered.slice(0,5):filtered} clients={page===2?clients:undefined} issues={page===4}
-              open={r=>page===2?setModal({kind:'history',row:r}):open(r)}/>}
+              selection={selection} open={r=>selection?select(selection.some(x=>x.id===r.id)?selection.filter(x=>x.id!==r.id):[...selection,r]):
+                page===2?setModal({kind:'history',row:r}):open(r)}/>}
           </Card>}
           <footer>Лише проіндексовані замовлення · Перевірка доставки: {date(data.checked,true)} · Київ</footer>
         </>}
       </Main>
     </div>
     {modal && <Modal title={modal.kind==='pair'?'Підключити браузер':modal.kind==='card'?'Картка замовлення':'Історія клієнта'} close={()=>setModal(null)}>
-      {modal.kind==='card'?<Details r={modal.row} history={()=>setModal({kind:'history',row:modal.row})}/>:
+      {modal.kind==='card'?<Details r={modal.row} token={token} history={()=>setModal({kind:'history',row:modal.row})}/>:
         modal.kind==='history'?<History token={token} row={modal.row} rows={data?.rows||[]} open={open}/>:<Pair token={token}/>}
     </Modal>}
   </div>

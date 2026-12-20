@@ -51,6 +51,7 @@ export async function audit({ store, bot, env, now = Date.now(), carrier = readC
   else if (hasProjects && kyivClock(now).hour >= 9 && kyivClock(now).hour < 20 &&
       (cb.value.shiftClosed || cb.value.shiftUnknown)) health.push('Є післяплати, відкриту зміну Checkbox не підтверджено.');
   const entries = { ...previous?.entries };
+  const pickup = new Set((previous?.pickup || []).filter(id=>pending.some(row=>row.id===id)));
   for (const row of Object.values(entries)) {
     if (eligible.some(o => o.id === row.id)) continue;
     if (row.sentAt && kyivDay(row.sentAt) < dayBefore(day,30)) continue;
@@ -72,6 +73,8 @@ export async function audit({ store, bot, env, now = Date.now(), carrier = readC
     });
     const row = { ...item,ops:result.value };
     const s = row.ops;
+    if(s.pickup)pickup.add(item.id);
+    else pickup.delete(item.id);
     if ([s.shippedDay,s.refusedDay,s.returnDay,s.receivedAt && kyivDay(s.receivedAt)].includes(day)) events[item.id] = row;
     const problem = issue(row,now);
     if (problem) {
@@ -82,9 +85,13 @@ export async function audit({ store, bot, env, now = Date.now(), carrier = readC
   }));
   if (Object.keys(events).length) await change(store,'ops/events/' + day, old => ({entries:{...old?.entries,...events}}));
   const warning = health.join('\n');
+  // Persist only the result of the existing check, never the shift or register payload.
+  const cash = cb.status !== 'fulfilled' ? 'unknown' : cb.value.offline ? 'offline'
+    : cb.value.shiftMismatch ? 'mismatch' : cb.value.shiftOpen ? 'opened' : cb.value.shiftClosed ? 'closed'
+    : hasProjects ? 'unknown' : 'unchecked';
   if (warning && previous?.health !== warning) notices.unshift(warning);
   const state = await change(store,'ops/problems',old => old?.lastCheck >= stamp ? null : ({
-    entries,completed,start,health:warning,lastCheck:stamp,after:batch.at(-1)?.id || '',
+    entries,completed,start,health:warning,cash,pickup:[...pickup],lastCheck:stamp,after:batch.at(-1)?.id || '',
     reported:old?.reported || start
   }));
   if (!state.changed) return { skipped:true };

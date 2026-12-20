@@ -4,6 +4,9 @@ import { issue } from '../lib/delivery-audit.js';
 import { identify, session, verify, makeCode, redeem } from '../lib/hub-auth.js';
 import { reportRows } from '../lib/ops-dashboard.js';
 import { report, validDay } from '../lib/ops-report.js';
+import { periodLedger } from '../lib/hub-ledger.js';
+import { labels } from '../lib/hub-print.js';
+import { telegramClient } from '../lib/telegram-client.js';
 
 const response = (statusCode, data = {}) => ({
   statusCode, headers: { 'Content-Type':'application/json; charset=utf-8', 'Cache-Control':'private, no-store',
@@ -28,7 +31,12 @@ async function card(store, id) {
     total:o.totalAmount, advance:o.prepaymentAmount, cod:o.codAmount,
     payment:o.source === 'site' ? field(o.status) : '', carrier:field(ops.carrier),
     project:field(ops.project), first:receipt(ops.advance), final:receipt(ops.final),
-    checked:ops.checkedAt || '', warning:cancelled ? '' : issue({...summary(o),ops})
+    checked:ops.checkedAt || '', warning:cancelled ? '' : issue({...summary(o),ops}),
+    editable:o.source==='instagram' && !cancelled && !o.ttn && !o.receiptNumber && !o.fiscalReceipt && !['closed','receipt_done'].includes(o.status),
+    updated:o.updatedAt, issued:o.novaPoshtaCreatedAt, shipped:ops.shippedDay,
+    pickup:!!ops.pickup, pickupSince:ops.pickupSince, received:ops.receivedAt,
+    refused:ops.refusedDay, returned:ops.returnDay, cancelledAt:o.cancelledAt,
+    carrierAt:ops.carrierAt, checkboxAt:ops.checkboxAt
   };
 }
 
@@ -51,12 +59,32 @@ export async function serveHub(event, env, getStore, now = Date.now()) {
   const store = getStore();
   if (action === 'pair' && user.via === 'tg') return response(200,await makeCode(store,user.id,now));
   const today = kyivDay(now);
+  if (action === 'archive') {
+    const [instagram,site] = await Promise.all(['orders/','ops/site/'].map(prefix=>store.list({prefix})));
+    const keys = [...instagram.blobs.map(b=>/^orders\/(MIVA-IG-[A-Z0-9-]+)\.json$/.exec(b.key)?.[1]),
+      ...site.blobs.map(b=>/^ops\/site\/(MIVA-[a-zA-Z0-9-]+)$/.exec(b.key)?.[1])];
+    return response(200,{ids:[...new Set(keys.filter(validId))].sort().reverse()});
+  }
+  if (action === 'ledger' && [1,7,30].includes(body.days)) {
+    return response(200,await periodLedger(store,today,body.days,now));
+  }
+  if (action === 'print') {
+    const file=await labels(store,body.items,body.format);
+    return file ? response(200,{file}) : response(409);
+  }
+  if (action === 'editor' && validId(body.id)) {
+    if (!(await card(store,body.id))?.editable) return response(409);
+    const bot=await telegramClient(env.TELEGRAM_BOT_TOKEN).getMe();
+    if (!/^[a-zA-Z0-9_]{5,32}$/.test(bot?.username||'')) return response(503);
+    return response(200,{bot:bot.username});
+  }
   if (action === 'list') {
     const days = body.days === 30 ? 30 : 7;
     const [orders,state] = await Promise.all([recent(store,days,today),read(store,'ops/problems')]);
     const start = dayBefore(today,days-1);
-    const all = [...orders.filter(o => kyivDay(o.createdAt) >= start).map(o => o.id),...Object.keys(state?.entries || {})];
-    return response(200,{today,ids:[...new Set(all.filter(validId))],checked:state?.lastCheck || '',health:state?.health || ''});
+    const all = [...orders.filter(o => kyivDay(o.createdAt) >= start).map(o => o.id),...Object.keys(state?.entries || {}),...(state?.pickup||[])];
+    return response(200,{today,ids:[...new Set(all.filter(validId))],checked:state?.lastCheck || '',health:state?.health || '',
+      cash:state?.cash || 'unknown'});
   }
   if (action === 'history' && typeof body.phone === 'string') {
     return response(200,{ids:(await history(store,body.phone)).map(row => row.id).filter(validId)});

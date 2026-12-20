@@ -3,6 +3,7 @@ import { AlertTriangle, ChevronRight, Copy, ExternalLink, Globe, Instagram, Pack
 import { Card } from './Shell'
 import { date, demo, money, status, states, initials, total, type Row } from './data'
 import { palette } from './Overview'
+import { Operations, printable } from './Actions'
 
 export function Modal({close,children,title}:{close:()=>void;children:ReactNode;title:string}){
   const dialog=useRef<HTMLDialogElement>(null)
@@ -28,7 +29,7 @@ export function CopyText({value}:{value:string}){
   }}>{value} <Copy size={14}/>{msg && <small>{msg}</small>}</button>
 }
 
-export function List({rows,open,clients,issues}:{rows:Row[];open:(r:Row)=>void;clients?:Map<string,Row[]>;issues?:boolean}){
+export function List({rows,open,clients,issues,selection}:{rows:Row[];open:(r:Row)=>void;clients?:Map<string,Row[]>;issues?:boolean;selection?:Row[]}){
   const [limit,setLimit]=useState(15)
   const items=clients ? [...clients.values()].map(list=>list[0]) : rows
   if(!items.length) return <div className="empty"><PackageOpen/><b>Нічого не знайдено</b><span>Змініть період або фільтри.</span></div>
@@ -37,7 +38,10 @@ export function List({rows,open,clients,issues}:{rows:Row[];open:(r:Row)=>void;c
     {items.slice(0,limit).map((r,i)=>{
       const s=status(r),group=clients && [...clients.values()][i]
       const Source=r.site?Globe:Instagram
-      return <button className="grid order" key={r.id} onClick={()=>open(r)}>
+      const selected=selection?.some(item=>item.id===r.id)
+      return <button className="grid order" key={r.id} onClick={()=>open(r)}
+          disabled={!!selection&&(!printable(r)||(!selected&&selection.length>=6))} aria-pressed={selected}>
+        {selection && <span className="pick">{selected?'✓':''}</span>}
         <span className="row person"><i className={'avatar a'+i%4}>{initials(r.name)}</i><span className="cut">
           <b>{r.name||'Без імені'}</b><small><Source size={13}/> {r.city|| (r.site?'Сайт':'Instagram')}</small></span></span>
         <span className="cut item"><span>{r.color||r.items||r.id}</span><small>{date(r.created,true)}
@@ -59,7 +63,7 @@ function Receipt({id}:{id:string}){
   if(!id) return <>Не підтверджено</>
   return demo ? <>Є чек · демо</> : <a target="_blank" rel="noreferrer" href={'https://check.checkbox.ua/'+id}>Відкрити чек <ExternalLink size={14}/></a>
 }
-export function Details({r,history}:{r:Row;history:()=>void}){
+export function Details({r,history,token}:{r:Row;history:()=>void;token:string}){
   return <>
     <div className="profile"><i className="avatar">{initials(r.name)}</i><h2>{r.name||'Без імені'}</h2>
       {r.phone && <CopyText value={r.phone}/>}<small>{r.site?'Сайт':r.handle||'Instagram'}</small>
@@ -84,5 +88,6 @@ export function Details({r,history}:{r:Row;history:()=>void}){
       </>}
     </Card>
     <small>Перевірка статусу: {date(r.checked,true)} · Київ</small>
+    <Operations r={r} token={token}/>
   </>
 }

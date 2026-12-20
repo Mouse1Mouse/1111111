@@ -122,6 +122,9 @@ export function observation(item, carrier, journal, data, now) {
   const next = { checkedAt: new Date(now).toISOString() };
   if (carrier) {
     next.carrier = carrier.status;
+    next.pickup = carrier.status === 'transit' && ['7','8'].includes(String(carrier.code));
+    next.pickupSince = next.pickup ? old.pickupSince || next.checkedAt : null;
+    next.carrierAt = next.checkedAt;
     if (['transit','received','refused'].includes(carrier.status)) next.shippedDay = old.shippedDay || today;
     if (carrier.status === 'received') next.receivedAt = old.receivedAt || next.checkedAt;
     if (carrier.status === 'refused') next.refusedDay = old.refusedDay || today;

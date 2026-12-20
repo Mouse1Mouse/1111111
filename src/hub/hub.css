@@ -216,3 +216,46 @@ dialog::backdrop { background:#0a201d55; backdrop-filter:blur(3px) }
   .guest article { padding:24px }
   .drawer { padding-inline:18px }
 }
+.morning,.balance,.costs { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:1px; overflow:hidden; background:var(--line) }
+.morning button { background:var(--white); display:flex; text-align:left; align-items:center; gap:14px; padding:16px 20px; font-size:13px }
+.morning button:hover { background:var(--pale) }
+.morning strong,.balance strong { display:block; font-size:23px; margin-block:3px; letter-spacing:-.6px }
+.morning svg { color:var(--green) }
+.morning svg:last-child { margin-left:auto; width:16px; color:var(--sub) }
+.morning button:last-child svg:first-child { color:#b28040 }
+.balance { grid-template-columns:1fr 1fr; border-radius:14px }
+.balance>div { background:var(--pale); padding:16px }
+.costs { grid-template-columns:repeat(auto-fit,minmax(115px,1fr)); gap:12px; background:transparent }
+.ledger,.print { display:flex; flex-direction:column; gap:16px }
+.ledger,.fact { overflow-wrap:anywhere }
+.ledger details { padding-top:14px; border-top:1px solid var(--line) }
+.ledger summary { cursor:pointer; font-weight:600; color:var(--green) }
+.ledger details small { margin-top:9px }
+.print { gap:8px }
+.print select,.print button { font-size:13px; padding:10px }
+.bulk { padding:0 24px 16px }
+.grid[aria-pressed] { position:relative; padding-left:48px }
+.grid[aria-pressed="true"] { background:var(--pale) }
+.pick { position:absolute; left:15px; width:20px; height:20px; border-radius:6px; border:1px solid var(--sub); display:grid; place-items:center }
+.grid[aria-pressed="true"] .pick { background:var(--green); color:var(--white) }
+.fact { padding-top:10px; border-top:1px solid var(--line); font-size:13px }
+.s8 { background:#e9f1fb; color:#3e668a }
+@media(max-width:890px){
+  .morning button { padding:13px; font-size:12px; gap:6px }
+  .morning svg { display:none }
+  .morning strong,.balance strong { font-size:20px }
+  .bulk { padding-inline:13px }
+}
+@media(max-width:570px){
+  .morning { grid-template-columns:1fr 1fr }
+  .morning button:last-child { grid-column:1/-1; padding-block:8px }
+  .morning button:last-child span { width:100%; display:flex; align-items:center; justify-content:space-between }
+  .morning button:last-child small { display:none }
+  .morning button:last-child svg { display:block; width:17px }
+  .period button { font-size:12px }
+  .listtop select { max-width:44vw; font-size:12px }
+  .balance>div { padding:10px }
+  .balance strong,.morning strong { font-size:18px }
+  .balance small { min-height:36px }
+  .ledger { gap:12px }
+}
