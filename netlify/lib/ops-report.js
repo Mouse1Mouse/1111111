@@ -11,9 +11,10 @@ const money = str => /^\d{1,7}(?:[.,]\d{1,2})?$/.test(str ?? '') ? Math.round(Nu
 
 export const costHelp = [
   '<b>Витрати · у гривнях</b>',
-  'Собівартість одиниці: /cost код тканина пошиття',
+  'За одиницю: /cost код тканина решта (усі витрати без тканини).',
   'Коди: 150, 200, euro, euro2, family або повний артикул MIVA-… зі звіту.',
-  'Щодня: /expenses реклама пакування інші (суми за день, не за одиницю).',
+  'За день: /expenses реклама додаткове_пакування інші_додаткові',
+  'Не дублюйте витрати із собівартості. Якщо є лише реклама на 300 грн: /expenses 300 0 0.',
   'За потреби додайте дату РРРР-ММ-ДД у кінці. Повторна команда замінює суму, а не додає її.',
   'Вартість товару діє з указаної дати. Якщо витрат не було, впишіть нулі.',
   'Перегляд: /report або /report РРРР-ММ-ДД.'
@@ -32,7 +33,8 @@ export async function recordCosts(store, text) {
   if (dayExpense) {
     const [ads, packaging, extra] = values;
     await change(store, 'ops/expenses/' + day, () => ({ ads, packaging, extra }));
-    return day + ' · реклама, пакування, інші: ' + values.map(amount).join(' / ');
+    return day + ' · реклама, додаткове пакування, інші додаткові: ' + values.map(amount).join(' / ') +
+      (packaging || extra ? '\nВіднімаються окремо. Перевірте, що цих витрат немає в собівартості.' : '');
   }
   const sku = Object.hasOwn(short,first) ? 'MIVA-' + short[first] : first?.toUpperCase();
   if (cmd !== '/cost' || !sku || !getCatalogProduct(sku)) return costHelp;
@@ -46,11 +48,15 @@ export async function recordCosts(store, text) {
 export async function costOverview(store) {
   const guide = setCostGuide((await read(store,'ops/rates'))?.rates,kyivDay());
   if (!guide) return costHelp;
+  const { nonFabric, components, listed, difference } = guide.included;
   return ['<b>Собівартість нових комплектів</b>',
-    'Тканина: ' + amount(guide.metrePrice) + '/пог. м. У звіті — погоджені суми за комплект.',
+    'Тканина (' + amount(guide.metrePrice) + '/пог. м) + решта витрат = повна собівартість.',
     ...guide.items.map(i => i.name + ' · ' + String(i.metres).replace('.',',') + ' м · ' +
       amount(i.fabric) + ' + ' + amount(i.sewing) + ' = <b>' + amount(i.fabric+i.sewing) + '</b>'),
-    '',costHelp].join('\n');
+    '', '<b>Що входить у стандартні ' + amount(nonFabric) + ' без тканини</b>',
+    ...components.map(c=>c.name + ': ' + amount(c.amount)),
+    'Разом за переліком: ' + amount(listed) + '. Різниця до погодженої суми: ' + amount(difference) + '.',
+    'Пакування й матеріали вже враховано.', '',costHelp].join('\n');
 }
 
 export function makeReport(orders, day, rates = {}, expenses, now = Date.now(), incomplete = '') {
@@ -90,7 +96,7 @@ export function makeReport(orders, day, rates = {}, expenses, now = Date.now(), 
     'Відправлено: ' + shipped.length + ' · отримано: ' + delivered.length,
     'Відмови: ' + refused.length + ' · повернення: ' + returned.length,
     'Вартість виданого товару: ' + amount(revenue),
-    expenses ? 'Реклама / пакування / інші: ' + [expenses.ads,expenses.packaging,expenses.extra].map(amount).join(' / ') : '',
+    expenses ? 'Реклама / додаткове пакування / інші додаткові: ' + [expenses.ads,expenses.packaging,expenses.extra].map(amount).join(' / ') : '',
     missing.size ? 'Прибуток не пораховано. Бракує: ' + [...missing].slice(0,12).join(', ') + '. /costs'
       : 'Собівартість: ' + amount(cost) + '\nРезультат за внесеними витратами: ' + amount(revenue - cost - operating),
     'Потребують уваги зараз: ' + problems.length + (problems.length ? ' · /issues' : ''),

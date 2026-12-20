@@ -8,7 +8,8 @@ type LedgerData={
   revenue:number;profit:number|null;delivered:number;refused:number;returns:number
   fabric:number;sewing:number;ads:number;packaging:number;extra:number
   skipped:string[];missing:number;warnings:string[]
-  setCosts?:{metrePrice:number;items:{name:string;metres:number;fabric:number;sewing:number}[]}|null
+  setCosts?:{metrePrice:number;items:{name:string;metres:number;fabric:number;sewing:number}[]
+    included?:{nonFabric:number;components:{name:string;amount:number}[];listed:number;difference:number}}|null
   products:{name:string;sku:string;qty:number;cost:number|null;revenue:number}[]
 }
 export const pending=(r:Row)=>!r.site && r.cod>0 && !!r.ttn && !r.final && !r.received && !r.refused &&
@@ -25,7 +26,7 @@ export function Morning({rows,issues,go}:{rows:Row[];issues:number;go:(p:number,
 function example(rows:Row[],days:number):LedgerData{
   const sold=rows.filter(r=>status(r)===3),qty=sold.length
   const sales=Math.round(total(sold)*100),fabric=qty*73000,sewing=qty*21000
-  const ads=days*35000,packaging=qty*2500,extra=days*1500
+  const ads=days*35000,packaging=0,extra=days*1500
   return {delivered:qty,refused:rows.filter(r=>r.carrier==='refused').length,returns:rows.filter(r=>status(r)===6).length,
     revenue:sales,profit:sales-fabric-sewing-ads-packaging-extra,fabric,sewing,ads,packaging,extra,
     skipped:[],missing:0,warnings:[],products:qty?[{sku:'DEMO',name:'Постільні комплекти',qty,revenue:sales,cost:fabric+sewing}]:[]}
@@ -43,6 +44,7 @@ export function Ledger({days,token,rows}:{days:number;token:string;rows:Row[]}){
   },[days,token])
   const info=demo?example(rows,days):data
   if(!info)return <Card className="report">{error?'Не вдалося завантажити витрати й видачі. Оновіть дані.':'Рахую видачі та витрати…'}</Card>
+  const included=info.setCosts?.included
   return <>
     <Card className="report ledger">
       <div className="row spread"><h2>За датою видачі</h2><small>Видано: {info.delivered} · Відмови: {info.refused} · Повернення: {info.returns}</small></div>
@@ -51,8 +53,10 @@ export function Ledger({days,token,rows}:{days:number;token:string;rows:Row[]}){
         <div><small>Результат за внесеними витратами</small><strong>{show(info.profit)}</strong></div>
       </div>
       <div className="costs">{(['fabric','sewing','ads','packaging','extra'] as const).map((key,i)=>
-        <div key={key}><small>{['Тканина','Пошиття','Реклама','Пакування','Інші'][i]}</small>
+        <div key={key}><small>{['Тканина','Решта собівартості','Реклама','Додаткове пакування','Інші додаткові'][i]}</small>
           <b>{show((i<2?info.missing:info.skipped.length)?null:info[key])}</b></div>)}</div>
+      <div className="row spread fact"><b>Повна собівартість виданого товару</b><strong>{show(info.missing?null:info.fabric+info.sewing)}</strong></div>
+      {!!info.packaging&&<small>Окремо віднято додаткове пакування. Перевірте, чи не внесли звичайне пакування повторно.</small>}
       {info.warnings.length>0&&<div className="alert"><b>Результат не пораховано</b>
         {info.warnings.map(x=><div key={x}>{x}</div>)}</div>}
       <small>За першою підтвердженою видачею в боті, незалежно від дати замовлення. Не банківська виписка. Відмови та повернення можуть стосуватися однієї ТТН.</small>
@@ -60,15 +64,21 @@ export function Ledger({days,token,rows}:{days:number;token:string;rows:Row[]}){
         <summary>Собівартість комплектів</summary>
         <p>Тканина — {show(info.setCosts.metrePrice)} за погонний метр. Для нових замовлень діють затверджені суми за комплект.</p>
         {info.setCosts.items.map(i=><div key={i.name} className="row spread fact">
-          <div>{i.name} · {i.metres.toLocaleString('uk-UA')} м<small>Тканина {show(i.fabric)} + пошиття {show(i.sewing)}</small></div>
+          <div>{i.name} · {i.metres.toLocaleString('uk-UA')} м<small>Тканина {show(i.fabric)} + решта витрат {show(i.sewing)}</small></div>
           <b>{show(i.fabric+i.sewing)}</b>
         </div>)}
+        {included&&<details>
+          <summary>Що входить у стандартні {show(included.nonFabric)} без тканини</summary>
+          {included.components.map(c=><div key={c.name} className="row spread fact"><span>{c.name}</span><b>{show(c.amount)}</b></div>)}
+          <small>Разом за переліком: {show(included.listed)}. Різниця до погодженої суми: {show(included.difference)}. Усе це вже включено в собівартість.</small>
+        </details>}
       </details>}
       <details>
         <summary>Витрати й собівартість · як заповнити</summary>
         <p>У приватному чаті бота надішліть <b>/costs</b>. Вкажіть фактичні суми у гривнях. Повторна команда за ту саму дату замінює попередні дані.</p>
-        <small>За день: /expenses реклама пакування інші РРРР-ММ-ДД</small>
-        <small>За одиницю: /cost артикул тканина пошиття РРРР-ММ-ДД. Діє від зазначеної дати створення замовлення.</small>
+        <small>За день: /expenses реклама додаткове_пакування інші_додаткові РРРР-ММ-ДД</small>
+        <small>Звичайне пакування й матеріали вже у собівартості. Якщо витратили лише 300 грн на рекламу: /expenses 300 0 0.</small>
+        <small>За одиницю: /cost артикул тканина решта_витрат РРРР-ММ-ДД. Діє від зазначеної дати створення замовлення.</small>
         {!!info.skipped.length&&<p>Дні без витрат: {info.skipped.join(', ')}</p>}
       </details>
     </Card>
