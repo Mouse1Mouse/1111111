@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { review } from '../src/hub/control.ts';
+import { controlStart, review } from '../src/hub/control.ts';
 import { periodLedger } from '../netlify/lib/hub-ledger.js';
 import { fakeStore } from './fixtures/fake-ops-store.js';
 
@@ -34,11 +34,32 @@ test('Control distinguishes stale carrier alerts, missing project and an unconfi
   assert.match(check({first:'x',project:'missing'}).warning,/Не повторюйте/);
   assert.equal(check({first:'x',project:'missing',issued:new Date(now-60000).toISOString()}).warning,'');
   assert.match(check({carrier:'received',received:created,project:'waiting'}).warning,/фінальний чек/);
-  assert.match(check({carrier:'received'}).warning,/планової/);
+  assert.equal(check({carrier:'received'}).warning,'');
   assert.equal(check({carrier:'received',received:created,final:'y'}).warning,'');
   assert.equal(check({carrier:'received',received:created,cod:0}).warning,'');
   assert.equal(check({carrier:'received',received:created,site:true}).warning,'');
   assert.deepEqual(check({carrier:'transit',pickup:true,pickupSince:'2026-12-20',project:'conflict'}).checks,['pickup','checkbox']);
+});
+
+test('Control reset leaves history intact and starts with newly issued waybills, not reindexed drafts',()=>{
+  const before=new Date(Date.parse(controlStart)-1).toISOString();
+  const old=Object.freeze({...row,created:before,issued:before,updated:created,carrier:'received',
+    warning:'old alert',linked:true});
+  const rows=[old,{...old,id:'gone',carrier:'deleted'},{...row,id:'draft',ttn:'',editable:true},
+    {...row,id:'new',created:before,issued:controlStart,project:'missing',first:'x'}];
+  const result=review(rows,now);
+  assert.deepEqual(result.map(r=>r.checks),[[],[],[],['checkbox']]);
+  assert.equal(result[0].ttn,old.ttn);
+  assert.equal(old.warning,'old alert');
+  assert.equal(review([{...row,carrier:'deleted'}],now)[0].warning,'');
+});
+
+test('A pending lookup is not a failed receipt. Stalled sync and confirmed problems still surface',()=>{
+  const recent={...row,linked:true,carrier:'received',issued:new Date(now-25*60000).toISOString()};
+  assert.equal(review([recent],now)[0].warning,'');
+  assert.match(review([recent],now+3600000)[0].warning,/не оновився/);
+  assert.match(review([{...recent,project:'error'}],now)[0].warning,/помилку/);
+  assert.equal(review([{...recent,project:'done',final:'y'}],now+3600000)[0].warning,'');
 });
 
 const bed={sku:'MIVA-BED-EURO',quantity:1,unitPrice:1800};

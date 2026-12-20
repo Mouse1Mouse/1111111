@@ -3,7 +3,7 @@ import { LayoutDashboard, ShoppingBag, UsersRound, BarChart3, ShieldAlert,
   Search, RefreshCw, LogOut, Monitor, Moon, Sun, ArrowRight, Loader2, CalendarDays } from 'lucide-react'
 import { Header, Main, Input, Card } from './Shell'
 import { Overview } from './Overview'
-import { checks, review, type Check } from './control'
+import { checks, controlStart, review, type Check } from './control'
 import { Print } from './Actions'
 import { Ledger, Morning, pending } from './Ledger'
 import { Details, Modal, List, CopyText } from './Orders'
@@ -44,7 +44,7 @@ export function Dashboard({token,telegram,logout}:Props){
     load().catch(()=>{if(active)setProgress('Архів неповний. Натисніть «Оновити дані».')})
     return ()=>{active=false}
   },[token,all,data])
-  const windowSize=days===30||page===4?30:7
+  const windowSize=days===30?30:7
   useEffect(()=>{
     let live=true
     setBusy(true);setError('');setData(null)
@@ -78,17 +78,18 @@ export function Dashboard({token,telegram,logout}:Props){
     setVerified(v=>new Map(v).set(next.id,{...next,warning:''}))
     setModal(m=>m?.kind==='card'&&m.row.id===next.id&&m.row.ttn===next.ttn?{kind:'card',row:next}:m)
   }
-  const liveRows=review((data?.rows||[]).map(latest))
+  const inspect=(rows:Row[])=>review(rows.map(latest),Date.now(),demo)
+  const liveRows=inspect(data?.rows||[])
   const issues=liveRows.filter(r=>r.checks.length)
   const visibleIssues=check?issues.filter(r=>r.checks.includes(check)):issues
-  const currentCard=(r:Row)=>liveRows.find(x=>x.id===r.id&&x.ttn===r.ttn)??review([latest(r)])[0]
+  const currentCard=(r:Row)=>liveRows.find(x=>x.id===r.id&&x.ttn===r.ttn)??inspect([r])[0]
   const deliveryView=page===1 && !all && (filter===2||filter===8)
   const shipping:Row[]=liveRows.filter(r=>recentShipment(r,today))
   for(const r of verified.values()){
     if(r.carrier==='transit' && !liveRows.some(x=>x.id===r.id) && recentShipment(r,today))shipping.push(r)
   }
   const searchTtn=page===1 && !all && filter<0 && /^\d{4,14}$/.test(query.trim())
-  const rows=page===4 ? visibleIssues : all ? (archive?review(archive.map(latest)):liveRows) : deliveryView ? shipping :
+  const rows=page===4 ? visibleIssues : all ? (archive?inspect(archive):liveRows) : deliveryView ? shipping :
     liveRows.filter(r=>(r.day>=start && r.day<=today) || (searchTtn && r.ttn.includes(query.trim())))
   const filtered=rows.filter(r=>matches(r,query) && (filter===-2 ? pending(r) : filter<0||filter===status(r)) &&
     (source==='all'||r.site===(source==='site')))
@@ -135,7 +136,7 @@ export function Dashboard({token,telegram,logout}:Props){
       <Main>
         <div className="title row spread">
           <div><h1>{page===0?'Огляд замовлень':pages[page]}</h1>
-            <small>{demo?'Вигадані дані · ':''}{page===4?'Картки за 30 днів і відкриті зауваження':all?'Уся історія':deliveryView?'Відправлення за 30 днів':date(start)+' — '+date(today)} · Київ</small>
+            <small>{demo?'Вигадані дані · ':''}{page===4?(demo?'Контроль відправлень':'ТТН від '+new Date(controlStart).toLocaleString('uk-UA',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Kyiv'})):all?'Уся історія':deliveryView?'Відправлення за 30 днів':date(start)+' — '+date(today)} · Київ</small>
           </div>
           {page!==4&&!deliveryView&&<div className="period">{[1,7,30].map((n,i)=><button key={n} aria-pressed={!all&&days===n}
             onClick={()=>{setDays(n);setAll(false);select(undefined)}}>
@@ -193,7 +194,7 @@ export function Dashboard({token,telegram,logout}:Props){
               {selection?<><small>Виберіть до 6 карток із ТТН</small><Print token={token} rows={selection}/></>:
               !all&&<button className="link" onClick={()=>setAll(true)}>Шукати за весь час →</button>}
             </div>}
-            {page===4 && !issues.length?<div className="empty">У доступних картках немає зауважень.</div>:
+            {page===4 && !issues.length?<div className="empty">Для нових ТТН у завантажених картках немає зауважень. Старі замовлення доступні в архіві.</div>:
             <List rows={page===0?filtered.slice(0,5):filtered} clients={page===2?clients:undefined} issues={page===4}
               selection={selection} open={r=>selection?select(selection.some(x=>x.id===r.id)?selection.filter(x=>x.id!==r.id):[...selection,r]):
                 page===2?setModal({kind:'history',row:r}):open(r)}/>}

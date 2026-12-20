@@ -97,9 +97,10 @@ export async function serveHub(event, env, getStore, now = Date.now()) {
       read(store,'ops/shipments')]);
     const {updates,include,asOf,missing}=await trackShipments(shipments,orders,state,env,now);
     const start = dayBefore(today,days-1);
-    const flags=updates.filter(u=>['deleted','not_found','refused','received'].includes(u.carrier));
+    // Include prepared shipments even if the draft predates the selected week.
+    // Changing tabs must not remove them from the attention queue.
     const all = [...orders.filter(o => kyivDay(o.createdAt) >= start).map(o => o.id),...Object.keys(state?.entries || {}),...(state?.pickup||[]),...include,
-      ...flags.map(u=>u.id)];
+      ...updates.map(u=>u.id)];
     return response(200,{today,ids:[...new Set(all.filter(validId))],checked:state?.lastCheck || '',health:state?.health || '',
       tracking:{updates,asOf,missing},
       cash:state?.cash || 'unknown'});

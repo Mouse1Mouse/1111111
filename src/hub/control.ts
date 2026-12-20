@@ -3,6 +3,10 @@ import type { Row } from './data'
 export const checks = {checkbox:'Checkbox',duplicate:'Можливі дублі',carrier:'Проблемні ТТН',pickup:'На пошті 3+ дні',card:'Дані картки',other:'Інше'}
 export type Check=keyof typeof checks
 export type Finding=Row & {checks:Check[]}
+// One shared reset, not a sliding cutoff or a per-device dismissal.
+// Only the Hub attention queue changes; history and fiscal records stay intact.
+export const controlStart='2026-12-20T15:30:00+02:00'
+const startMs=Date.parse(controlStart)
 const clean=(v:string)=>v?.toLowerCase().replace(/[\s№#.,&/–—-]+/g,'')||''
 const ref=(r:Row)=>r.ttn?'…'+r.ttn.slice(-4):r.id
 const projectText:Record<string,string>={
@@ -14,7 +18,7 @@ const projectText:Record<string,string>={
 }
 
 // Only annotate the current view. A similar order is never proof of a duplicate.
-export function review(rows:Row[],now=Date.now()):Finding[]{
+export function review(rows:Row[],now=Date.now(),demo=false):Finding[]{
   const numbers=new Map<string,Row[]>(),customers=new Map<string,Row[]>()
   const notes=new Map<string,Map<Check,Set<string>>>()
   function add(r:Row,k:Check,text:string){
@@ -25,7 +29,12 @@ export function review(rows:Row[],now=Date.now()):Finding[]{
   }
   for(const r of rows){
     if(r.cancelled)continue
+    // A draft from before the reset may still receive a new waybill afterwards.
+    const issued=Date.parse(r.issued||r.created)
+    if(!demo&&issued<startMs)continue
     const gone=r.carrier==='deleted',missing=r.carrier==='not_found'
+    if(!r.ttn)continue
+    if(gone&&!r.first&&!r.final&&!r.project&&!r.smsFailed&&!r.warning)continue
     if(!r.site&&!gone&&!r.returned&&!r.received&&!r.refused&&
       !['received','refused'].includes(r.carrier)&&(r.editable||r.ttn)){
       const empty=(v:string)=>/^(?:|не вказано|[-—])$/i.test(v.trim())
@@ -49,15 +58,13 @@ export function review(rows:Row[],now=Date.now()):Finding[]{
     if(Object.prototype.hasOwnProperty.call(projectText,r.project))add(r,'checkbox',projectText[r.project])
     if(r.smsFailed)add(r,'checkbox','Чек є, але SMS не підтверджено.')
     if(!r.site&&r.ttn&&r.cod>0&&!r.final&&!['returned','cancelled'].includes(r.project)){
-      const age=now-Date.parse(r.issued||r.created)
+      const age=now-issued
       if(r.project==='missing'&&(r.linked||r.first)&&age>=1200000)
         add(r,'checkbox',r.first?'Аванс є, проєкт не знайдено. Не повторюйте аванс.':'Аванс і проєкт не підтверджені.')
-      if(!r.project&&(r.first||r.linked)&&age>=1200000&&!gone)
-        add(r,'checkbox','Немає даних про проєкт Checkbox. Не повторюйте аванс без звірки.')
-      if(r.received&&now-Date.parse(r.received)>=900000)
+      if(!r.project&&(r.first||r.linked)&&age>=3600000&&!gone)
+        add(r,'checkbox','Статус проєкту не оновився за годину. Звірте в Checkbox, не повторюйте аванс.')
+      if(r.received&&now-Date.parse(r.received)>=900000&&(r.first||r.linked||r.project==='waiting'))
         add(r,'checkbox','Посилку видано, фінальний чек не підтверджено.')
-      else if(!r.received&&r.carrier==='received')
-        add(r,'checkbox','Нова пошта підтвердила видачу. Очікуємо планової перевірки чека.')
     }
     if(r.warning&&!notes.get(r.id)?.size&&r.warning!=='Нова пошта не підтвердила ТТН.')
       add(r,'other',r.warning)
