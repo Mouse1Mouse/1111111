@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { AlertTriangle, ChevronRight, Copy, ExternalLink, Globe, Instagram, PackageOpen, X } from 'lucide-react'
 import { Card } from './Shell'
-import { date, demo, money, status, states, initials, total, type Row } from './data'
+import { api, date, demo, money, status, states, initials, total, type Row } from './data'
 import { palette } from './Overview'
 import { Operations, printable } from './Actions'
 
@@ -63,7 +63,18 @@ function Receipt({id}:{id:string}){
   if(!id) return <>Не підтверджено</>
   return demo ? <>Є чек · демо</> : <a target="_blank" rel="noreferrer" href={'https://check.checkbox.ua/'+id}>Відкрити чек <ExternalLink size={14}/></a>
 }
-export function Details({r,history,token}:{r:Row;history:()=>void;token:string}){
+export function Details({r,history,token,tracked}:{r:Row;history:()=>void;token:string;tracked:(next:Row)=>void}){
+  const [checking,setChecking]=useState(false),[note,setNote]=useState('')
+  async function check(){
+    setChecking(true);setNote('')
+    try {
+      const hit=await api<Pick<Row,'id'|'ttn'|'carrier'|'pickup'|'carrierAt'>>('track',{token,id:r.id})
+      if(hit.id!==r.id || hit.ttn!==r.ttn)throw new Error('changed')
+      tracked({...r,...hit,trackingMiss:false,pickupSince:hit.pickup?r.pickupSince:undefined})
+      setNote('Статус отримано від Нової пошти.')
+    }catch{setNote('Нова пошта не підтвердила статус. Оновіть картку й спробуйте ще раз.')}
+    finally{setChecking(false)}
+  }
   return <>
     <div className="profile"><i className="avatar">{initials(r.name)}</i><h2>{r.name||'Без імені'}</h2>
       {r.phone && <CopyText value={r.phone}/>}<small>{r.site?'Сайт':r.handle||'Instagram'}</small>
@@ -77,6 +88,11 @@ export function Details({r,history,token}:{r:Row;history:()=>void;token:string})
     <section><h3>Доставка · {states[status(r)]}</h3>
       <p>{[r.city,r.branch].filter(Boolean).join(', ')}</p>
       {r.ttn ? <CopyText value={r.ttn}/> : 'ТТН не вказана'}
+      {r.ttn&&<small>Нова пошта · {r.carrierAt?date(r.carrierAt,true)+' за Києвом':'немає часу підтвердження'}</small>}
+      {r.trackingMiss&&<small>Не вдалося оновити статус цієї ТТН.</small>}
+      {!demo && !r.cancelled && r.ttn && <button className="link" disabled={checking} onClick={check}>
+        {checking?'Перевіряю…':'Перевірити в Новій пошті'}</button>}
+      {note&&<small role="status">{note}</small>}
     </section>
     <Card className="payments">
       {r.site ? <div>Оплата сайту · {payments[r.payment]||'Не підтверджено'}</div>:<>
@@ -87,7 +103,7 @@ export function Details({r,history,token}:{r:Row;history:()=>void;token:string})
           <small>Фінальний чек · <Receipt id={r.final}/></small></>}
       </>}
     </Card>
-    <small>Перевірка статусу: {date(r.checked,true)} · Київ</small>
+    <small>Планова перевірка: {date(r.checked,true)} · Київ</small>
     <Operations r={r} token={token}/>
   </>
 }

@@ -10,25 +10,27 @@ const key = v => String(v ?? '').toLowerCase();
 export async function readCarrier(numbers, env, request = fetch) {
   const unique = [...new Set(numbers.filter(ttn))];
   if (!unique.length) return new Map();
-  if (!env.NOVA_POSHTA_API_KEY || unique.length > 50) throw new Error('tracking_unavailable');
+  const apiKey=env.NOVA_POSHTA_API_KEY?.trim();
+  if (!apiKey || unique.length > 50) throw new Error('tracking_unavailable');
   const res = await request('https://api.novaposhta.ua/v2.0/json/', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     signal: AbortSignal.timeout(6000), redirect: 'error',
-    body: JSON.stringify({ apiKey: env.NOVA_POSHTA_API_KEY, modelName: 'TrackingDocument',
+    body: JSON.stringify({ apiKey, modelName: 'TrackingDocument',
       calledMethod: 'getStatusDocuments', methodProperties: { Documents: unique.map(DocumentNumber => ({ DocumentNumber })) } })
   });
   const reply = res.ok && await res.json();
   if (!reply?.success || !Array.isArray(reply.data)) throw new Error('tracking_unavailable');
   const map = new Map();
   for (const row of reply.data) {
-    if (!unique.includes(row.Number)) continue;
-    const code = String(row.StatusCode);
+    const number = String(row?.Number ?? row?.DocumentNumber ?? '').trim();
+    if (!unique.includes(number)) continue;
+    const code = String(row.StatusCode ?? '').trim();
     const status = ['9','10','11'].includes(code) ? 'received'
       : ['102','103','108'].includes(code) ? 'refused'
       : ['2','3'].includes(code) ? 'unavailable'
       : ['4','41','5','6','7','8','12','101'].includes(code) ? 'transit'
       : code === '1' ? 'prepared' : 'unknown';
-    map.set(row.Number, { status, code });
+    map.set(number, { status, code });
   }
   return map;
 }

@@ -1,12 +1,13 @@
 import { db, history, read, recent, stateKey, validId, webKey, dayBefore, summary } from '../lib/ops-store.js';
 import { kyivDay } from '../lib/fiscal-shift.js';
-import { issue } from '../lib/delivery-audit.js';
+import { issue, readCarrier } from '../lib/delivery-audit.js';
 import { identify, session, verify, makeCode, redeem } from '../lib/hub-auth.js';
 import { reportRows } from '../lib/ops-dashboard.js';
 import { report, validDay } from '../lib/ops-report.js';
 import { periodLedger } from '../lib/hub-ledger.js';
 import { labels } from '../lib/hub-print.js';
 import { telegramClient } from '../lib/telegram-client.js';
+import { trackShipments } from '../lib/hub-tracking.js';
 
 const response = (statusCode, data = {}) => ({
   statusCode, headers: { 'Content-Type':'application/json; charset=utf-8', 'Cache-Control':'private, no-store',
@@ -59,6 +60,14 @@ export async function serveHub(event, env, getStore, now = Date.now()) {
   const store = getStore();
   if (action === 'pair' && user.via === 'tg') return response(200,await makeCode(store,user.id,now));
   const today = kyivDay(now);
+  if (action === 'track' && validId(body.id)) {
+    const row=await card(store,body.id);
+    if(!row || row.cancelled || !/^\d{14}$/.test(row.ttn))return response(409);
+    const hit=(await readCarrier([row.ttn],env)).get(row.ttn);
+    if(!hit || ['unknown','unavailable'].includes(hit.status))return response(503);
+    return response(200,{id:row.id,ttn:row.ttn,carrier:hit.status,carrierAt:new Date(now).toISOString(),
+      pickup:hit.status==='transit' && ['7','8'].includes(hit.code)});
+  }
   if (action === 'archive') {
     const [instagram,site] = await Promise.all(['orders/','ops/site/'].map(prefix=>store.list({prefix})));
     const keys = [...instagram.blobs.map(b=>/^orders\/(MIVA-IG-[A-Z0-9-]+)\.json$/.exec(b.key)?.[1]),
@@ -80,10 +89,13 @@ export async function serveHub(event, env, getStore, now = Date.now()) {
   }
   if (action === 'list') {
     const days = body.days === 30 ? 30 : 7;
-    const [orders,state] = await Promise.all([recent(store,days,today),read(store,'ops/problems')]);
+    const [orders,state,shipments] = await Promise.all([recent(store,days,today),read(store,'ops/problems'),
+      read(store,'ops/shipments')]);
+    const {updates,include,asOf,missing}=await trackShipments(shipments,orders,state,env,now);
     const start = dayBefore(today,days-1);
-    const all = [...orders.filter(o => kyivDay(o.createdAt) >= start).map(o => o.id),...Object.keys(state?.entries || {}),...(state?.pickup||[])];
+    const all = [...orders.filter(o => kyivDay(o.createdAt) >= start).map(o => o.id),...Object.keys(state?.entries || {}),...(state?.pickup||[]),...include];
     return response(200,{today,ids:[...new Set(all.filter(validId))],checked:state?.lastCheck || '',health:state?.health || '',
+      tracking:{updates,asOf,missing},
       cash:state?.cash || 'unknown'});
   }
   if (action === 'history' && typeof body.phone === 'string') {

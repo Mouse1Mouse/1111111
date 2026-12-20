@@ -5,13 +5,34 @@ export type Row = {
   first:string; final:string; checked:string; warning:string
   issued?:string; shipped?:string; pickup?:boolean; pickupSince?:string; received?:string; refused?:string; returned?:string
   editable?:boolean; updated?:string; cancelledAt?:string; carrierAt?:string; checkboxAt?:string
+  trackingMiss?:boolean
 }
+type Tracking={asOf:string;missing:number;updates:{id:string;ttn:string;carrier:string;pickup:boolean}[]}
 export type Session = {token:string; expires:number}
-export type Snapshot = {today:string; checked:string; health:string; cash?:string; rows:Row[]; missing:number}
+export type Snapshot = {today:string; checked:string; health:string; cash?:string; rows:Row[]; missing:number;tracking?:Tracking}
+export function withTracking(rows:Row[],tracking?:Tracking){
+  if(!tracking)return rows
+  const updates=new Map(tracking.updates.map(x=>[x.id,x]))
+  return rows.map(r=>{
+    const fresh=updates.get(r.id)
+    if(!fresh || fresh.ttn!==r.ttn || r.cancelled || r.received || r.refused || r.returned ||
+      ['received','refused'].includes(r.carrier) || (r.carrierAt && r.carrierAt>tracking.asOf))return r
+    if(!fresh.carrier)return {...r,trackingMiss:true}
+    return {...r,carrier:fresh.carrier,pickup:fresh.pickup,carrierAt:tracking.asOf,
+      pickupSince:fresh.pickup?r.pickupSince:undefined}
+  })
+}
 export const demo = new URLSearchParams(location.search).has('demo')
 export const money = (n:number) => Number.isFinite(n) ? n.toLocaleString('uk-UA',{maximumFractionDigits:2})+' ₴' : '—'
 export const total = (list:Row[],key:'total'|'advance'|'cod'='total') => list.reduce((n,r)=>n+Math.round((r[key]||0)*100),0)/100
-export const day = () => new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Kyiv'}).format(new Date())
+const kyivDate = new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Kyiv'})
+export const day = () => kyivDate.format(new Date())
+export function recentShipment(r:Row,today:string){
+  if(!r.ttn||r.cancelled)return false
+  const issued=Date.parse(r.issued||'')
+  const sent=Number.isFinite(issued)?kyivDate.format(issued):r.day
+  return sent>=shift(today,-29)&&sent<=today
+}
 export const shift = (date:string,n:number) => new Date(Date.parse(date+'T12:00Z')+n*86400000).toISOString().slice(0,10)
 export const date = (d:string,full=false) => d ? new Date(d).toLocaleString('uk-UA',{timeZone:'Europe/Kyiv', day:'2-digit',
   month:'2-digit',...(full ? {hour:'2-digit',minute:'2-digit'} : {})}) : '—'
@@ -52,5 +73,5 @@ export async function snapshot(token:string,days:number,alive:()=>boolean):Promi
   if(demo) return (await import('./demo')).sample()
   const info=await api<Omit<Snapshot,'rows'|'missing'>&{ids:string[]}>('list',{token,days})
   const rows=await cards(token,info.ids,alive)
-  return {...info,rows,missing:info.ids.length-rows.length}
+  return {...info,rows:withTracking(rows,info.tracking),missing:info.ids.length-rows.length}
 }

@@ -240,6 +240,16 @@ dialog::backdrop { background:#0a201d55; backdrop-filter:blur(3px) }
 .grid[aria-pressed="true"] .pick { background:var(--green); color:var(--white) }
 .fact { padding-top:10px; border-top:1px solid var(--line); font-size:13px }
 .s8 { background:#e9f1fb; color:#3e668a }
+.routes { display:flex; align-items:center; gap:10px; padding:14px 18px; flex-wrap:wrap }
+.routes div { margin-right:auto }
+.routes button { display:flex; justify-content:space-between; align-items:center; gap:14px; padding:8px 15px; border-radius:11px; background:var(--pale); color:var(--green); font-weight:600 }
+.routes strong { font-size:19px }
+.routes button[aria-pressed=true],.routes button:hover { background:var(--green); color:var(--white) }
+@media(max-width:640px){
+  .routes { padding:14px }
+  .routes div { width:100% }
+  .routes button { flex:1; padding-inline:10px; gap:6px; white-space:nowrap; font-size:13px }
+}
 @media(max-width:890px){
   .morning button { padding:13px; font-size:12px; gap:6px }
   .morning svg { display:none }
