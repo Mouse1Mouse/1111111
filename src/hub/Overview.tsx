@@ -3,7 +3,7 @@ import { ArrowUpRight, CheckCircle as CircleCheck, Layers3, ShoppingBag, Wallet,
 import { Card } from './Shell'
 import { date, shift, states, status, money, total, type Row } from './data'
 
-export const palette = ['#d4ae73','#9ab0a6','#52857a','#224e44','#ce775c','#a39d92','#ae7264','#9989b9','#6e91b1']
+export const palette = ['#d4ae73','#9ab0a6','#52857a','#224e44','#ce775c','#a39d92','#ae7264','#9989b9','#6e91b1','#8a7870','#b78345']
 type Props = {rows:Row[]; today:string; days:number; choose:(s:number)=>void}
 export function Overview({rows,today,days,choose}:Props){
   const [focus,setFocus]=useState<number|null>(null)

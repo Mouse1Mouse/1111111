@@ -42,7 +42,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     if (value === undefined) delete process.env[name]; else process.env[name] = value;
   }
   const originalFetch = globalThis.fetch;
-  const data = new Map(), messages = [], outbound = [];
+  const data = new Map(), messages = [], outbound = [], waybills = [];
   const advanceDone = {
     id: advanceId, shift_id: shiftId, cash_register_id: registerId, type: 'SELL', status: 'DONE',
     total_sum: 20000, total_payment: 20000, total_rest: 0, payments: [{ type: 'CASHLESS', value: 20000 }],
@@ -96,6 +96,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     }
     if (url.hostname === 'api.novaposhta.ua') {
       outbound.push('waybill');
+      waybills.push(JSON.parse(options.body).methodProperties);
       assert.equal(JSON.parse(options.body).methodProperties.AfterpaymentOnGoodsCost, cod.toFixed(2));
       if (mutateDuringCarrier) put(orderKey, JSON.stringify({ ...order, city: 'ConcurrentEdit' }));
       return Response.json({ success: true, data: [{ IntDocNumber: ttn, Ref: 'synthetic-carrier-ref' }], errors: [], warnings: [] });
@@ -163,15 +164,17 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     return Response.json({ id: projectId, ettnNumber: ttn, status: 'created', provider: 'novapost',
       cashRegister: { id: registerId }, totalSum: 175000 });
   };
-  const click = (action, suppliedNonce = shipment.linkedCheckout ? nonce : undefined) => handler({ httpMethod: 'POST', headers: { 'x-telegram-bot-api-secret-token': 'synthetic-secret',
+  const update = payload => handler({ httpMethod: 'POST', headers: { 'x-telegram-bot-api-secret-token': 'synthetic-secret',
     'x-nf-site-id': siteId, 'x-nf-deploy-id': 'synthetic-deploy' },
   blobs: Buffer.from(JSON.stringify({ url: 'https://ordinary-blobs.invalid', token: 'synthetic-blob-token' })).toString('base64'),
-  body: JSON.stringify({ update_id: ++updateId, callback_query: { id: 'synthetic',
+  body: JSON.stringify({ update_id: ++updateId, ...payload }) });
+  const type = text => update({message:{chat:{id:42,type:'private'},from:{id:42,is_bot:false},text,message_id:8}});
+  const click = (action, suppliedNonce = shipment.linkedCheckout ? nonce : undefined) => update({ callback_query: { id: 'synthetic',
     data: `${action}:${['np_create','np_email'].includes(action) && suppliedNonce ? `${suppliedNonce}:` : ''}${id}`,
-    from: { id: 42, is_bot: false }, message: { chat: { id: 42, type: 'private' }, message_id: 7 } } }) });
+    from: { id: 42, is_bot: false }, message: { chat: { id: 42, type: 'private' }, message_id: 7 } } });
   try {
     if (callback) {
-      await callback({ click, messages, outbound, data, orderKey, attemptKey });
+      await callback({ click, type, messages, outbound, data, orderKey, attemptKey, waybills });
       return;
     }
     assert.equal((await click('np_create')).statusCode, 200);
@@ -196,6 +199,35 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
 }
 
 test('one Telegram confirmation saves the new waybill, reserves it, then requests one Checkbox project', checkoutFixture);
+
+test('colour code edits only a matching preview and survives the carrier save, not a second order',()=>checkoutFixture({
+  mode:'linked',advancePaused:true,
+  callback:async({click,type,messages,outbound,data,orderKey,waybills})=>{
+    const stored=data.get('sessions/42.json'), s=JSON.parse(stored.text);
+    s.shipment.description='моховий';
+    s.previewMessageId=7;
+    s.updatedAt=new Date().toISOString();
+    stored.text=JSON.stringify(s);
+    await type('Бордо01');
+    assert.match(messages.at(-1).text,/Напис не змінено/);
+    await type('Моховий33');
+    const preview=JSON.parse(data.get('sessions/42.json').text);
+    assert.equal(preview.shipment.description,'Моховий33');
+    assert.deepEqual(outbound,[]);
+    await click('np_create');
+    assert.deepEqual(outbound,[],'old confirmation cannot submit an earlier label');
+    await click('np_create',preview.shipment.linkedCheckout.nonce);
+    assert.deepEqual(outbound,['waybill']);
+    assert.equal(waybills[0].Description,'Моховий33');
+    assert.equal(waybills[0].InfoRegClientBarcodes,'Моховий33');
+    const order=JSON.parse(data.get(orderKey).text);
+    assert.deepEqual(order.novaPoshtaLabel,{ttn:order.ttn,text:'Моховий33'});
+    assert.match(JSON.stringify(messages),/Передано в Нову пошту: <b>Моховий33/);
+    await type('Моховий34');
+    assert.match(messages.at(-1).text,/Напис не змінено/);
+    assert.deepEqual(outbound,['waybill']);
+  }
+}));
 
 test('with automatic advances paused, Telegram saves the controlled waybill without any Checkbox call', () => checkoutFixture({
   mode: 'linked', advancePaused: true, closedShift: true,

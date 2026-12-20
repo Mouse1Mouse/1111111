@@ -351,6 +351,9 @@ export function createMonobankPrepaymentStore({ fetchImpl = globalThis.fetch, st
       try {
         const id = order?.id;
         const marker = order?.checkboxDeliveryIntent;
+        const label = order?.novaPoshtaLabel;
+        if (label !== undefined && (!plain(label) || label.ttn !== order.ttn || Object.keys(label).length !== 2 ||
+            typeof label.text !== 'string' || !label.text.trim() || label.text.length > 36)) return simple('invalid_order');
         if (!key(id, ORDER) || !key(expectedEtag, ETAG) || !key(order.ttn, /^\d{14}$/u) ||
             !key(order.novaPoshtaRef, /^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/u) ||
             canonicalTimestamp(order.novaPoshtaCreatedAt) === null || order.source !== 'instagram' ||
@@ -365,7 +368,7 @@ export function createMonobankPrepaymentStore({ fetchImpl = globalThis.fetch, st
             before.data.checkboxDeliveryIntent || before.data.receiptNumber || before.data.fiscalReceipt ||
             before.data.novaPayReceivedAt || before.data.closedAt || before.data.cancelledAt) return simple('order_revision_conflict');
         const allowed = new Set(['ttn', 'novaPoshtaRef', 'novaPoshtaDeliveryCost', 'novaPoshtaEstimatedDeliveryDate',
-          'novaPoshtaCreatedAt', 'checkboxDeliveryIntent', 'prepaymentReceivedAt', 'prepaymentReceivedAmount',
+          'novaPoshtaCreatedAt', 'novaPoshtaLabel', 'checkboxDeliveryIntent', 'prepaymentReceivedAt', 'prepaymentReceivedAmount',
           'prepaymentTransactionId', 'updatedAt', 'status']);
         const keys = new Set([...Object.keys(before.data), ...Object.keys(order)]);
         if ([...keys].some(k => !allowed.has(k) && digest(before.data[k] ?? null) !== digest(order[k] ?? null))) return simple('invalid_order');

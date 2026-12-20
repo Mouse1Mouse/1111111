@@ -7,7 +7,7 @@ import { report, validDay } from '../lib/ops-report.js';
 import { periodLedger } from '../lib/hub-ledger.js';
 import { labels } from '../lib/hub-print.js';
 import { telegramClient } from '../lib/telegram-client.js';
-import { trackShipments } from '../lib/hub-tracking.js';
+import { hubCarrier, trackShipments } from '../lib/hub-tracking.js';
 
 const response = (statusCode, data = {}) => ({
   statusCode, headers: { 'Content-Type':'application/json; charset=utf-8', 'Cache-Control':'private, no-store',
@@ -29,6 +29,7 @@ async function card(store, id) {
     number:field(o.customerOrderNumber), name:field(o.customerName), phone:field(o.phone,25),
     handle:field(o.instagramHandle), city:field(o.city), branch:field(o.branch,180),
     color:field(o.color), items:field(o.itemsSummary,1200), ttn:field(o.ttn,25),
+    label:o.ttn && o.novaPoshtaLabel?.ttn===o.ttn ? field(o.novaPoshtaLabel.text,36) : '',
     total:o.totalAmount, advance:o.prepaymentAmount, cod:o.codAmount,
     payment:o.source === 'site' ? field(o.status) : '', carrier:field(ops.carrier),
     project:field(ops.project), first:receipt(ops.advance), final:receipt(ops.final),
@@ -64,8 +65,9 @@ export async function serveHub(event, env, getStore, now = Date.now()) {
     const row=await card(store,body.id);
     if(!row || row.cancelled || !/^\d{14}$/.test(row.ttn))return response(409);
     const hit=(await readCarrier([row.ttn],env)).get(row.ttn);
-    if(!hit || ['unknown','unavailable'].includes(hit.status))return response(503);
-    return response(200,{id:row.id,ttn:row.ttn,carrier:hit.status,carrierAt:new Date(now).toISOString(),
+    const carrier=hubCarrier(hit);
+    if(!carrier)return response(503);
+    return response(200,{id:row.id,ttn:row.ttn,carrier,carrierAt:new Date(now).toISOString(),
       pickup:hit.status==='transit' && ['7','8'].includes(hit.code)});
   }
   if (action === 'archive') {

@@ -901,6 +901,7 @@ function shipmentPreviewHtml(shipment) {
     `📐 Розмір: <b>${Number(dimensions.length)}×${Number(dimensions.width)}×${Number(dimensions.height)} см</b>`,
     `🏷 Напис на етикетці: <b>${escapeHtml(shipment.description || 'Постільна білизна')}</b>`,
     `🔢 Внутрішній номер: <b>${escapeHtml(shipment.description || 'Постільна білизна')}</b>`,
+    'Щоб додати код, до підтвердження надішліть цей колір із номером або натисніть «Змінити напис на етикетці».',
     `💰 Оголошена вартість: <b>${money(shipment.totalAmount)}</b>`,
     `💵 Післяплата NovaPay: <b>${money(shipment.codAmount)}</b>`,
     ...(shipment.linkedCheckout ? [
@@ -1087,7 +1088,7 @@ const AI_EDIT_FIELDS = Object.freeze({
   color: {
     key: 'color',
     label: 'Колір для ТТН',
-    prompt: 'Введіть колір або принт для етикетки ТТН. Наприклад: Рожевий',
+    prompt: 'Введіть колір із кодом для етикетки ТТН. Наприклад: Моховий33',
     validate: (value) => cleanText(value, 80).length >= 2
   },
   items: { key: 'itemsSummary', label: 'Товари', prompt: STEPS.itemsSummary.prompt, validate: STEPS.itemsSummary.validate },
@@ -1531,8 +1532,8 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent, optio
   }
 
   if (session.mode === 'await_np_description') {
-    const description = cleanText(text, 36);
-    if (description.length < 2 || description === '-') {
+    const description = cleanText(text, 37);
+    if (description.length < 2 || description.length > 36 || description === '-') {
       await bot.sendMessage(chatId, 'Введіть короткий напис до 36 символів. Наприклад: Рожевий 567');
       return;
     }
@@ -1543,6 +1544,8 @@ async function handleSessionInput(bot, chatId, text, session, lambdaEvent, optio
       updatedAt: new Date().toISOString()
     };
     await sendShipmentPreview(bot, chatId, updatedSession, session.previewMessageId);
+    await bot.sendMessage(chatId, '🏷 Напис і внутрішній номер у перегляді: <b>' + escapeHtml(description) +
+      '</b>. Перевірте вище й підтвердіть створення ТТН.');
     return;
   }
 
@@ -1798,6 +1801,20 @@ async function openOperationsPanel(lambdaEvent, options) {
   }
 }
 
+// A short colour code can amend only a matching, recent preview. Never infer
+// an order from chat history, or send an extra carrier request from plain text.
+function labelShortcut(text, session, replyId) {
+  if (text.length > 36 || !/^[\p{L}][\p{L} &/'’.-]+[№#]?\s*\d{1,5}$/u.test(text)) return null;
+  const recent = Date.now() - Date.parse(session?.updatedAt);
+  if (!(recent >= 0 && recent < 15 * 60_000) || (replyId && replyId !== session.previewMessageId)) return 'guide';
+  const base = s => String(s || '').toLowerCase().replace(/[\s№#]*\d+$/u,'').trim();
+  if (session.mode === 'confirm_ai_order' && (!session.draft.ttn || session.draft.ttn === '-') &&
+      base(session.draft.color) === base(text)) return 'draft';
+  if (session.mode === 'confirm_nova_poshta_ttn' && session.shipment?.orderId === session.orderId &&
+      base(session.shipment?.description) === base(text)) return 'preview';
+  return 'guide';
+}
+
 async function handleMessage(bot, message, lambdaEvent) {
   const chatId = String(message.chat.id);
   const image = selectedImage(message);
@@ -1870,7 +1887,7 @@ async function handleMessage(bot, message, lambdaEvent) {
   }
   if (/^\/cancel(?:@\w+)?$/i.test(text) || text === MENU_BUTTONS.CANCEL) {
     await clearSession(chatId);
-    await sendMainMenu(bot, chatId, 'Поточне введення скасовано.');
+    await sendMainMenu(bot, chatId, 'Скасовано лише введення. Збережені замовлення й ТТН не змінено.');
     return;
   }
   if (/^\/order(?:@\w+)?[ _]+/i.test(text)) {
@@ -1881,6 +1898,19 @@ async function handleMessage(bot, message, lambdaEvent) {
   }
 
   const session = await getSessionForInput(chatId);
+  if (!INPUT_SESSION_MODES.has(session?.mode)) {
+    const shortcut = labelShortcut(text, session, message.reply_to_message?.message_id);
+    if (shortcut === 'preview' || shortcut === 'draft') {
+      const edit = shortcut === 'preview' ? {mode:'await_np_description'} : {mode:'await_ai_edit',field:'color'};
+      await handleSessionInput(bot,chatId,text,{...session,...edit},lambdaEvent);
+      if (shortcut === 'preview') return;
+      return bot.sendMessage(chatId, '🏷 У попередньому перегляді: <b>' + escapeHtml(text) +
+        '</b>. Перевірте напис вище. ТТН ще не створено.');
+    }
+    if (shortcut === 'guide') {
+      return bot.sendMessage(chatId, 'Напис не змінено. До створення ТТН натисніть «🏷 Змінити напис на етикетці» та введіть колір із номером. Якщо ТТН уже є, перевірте її етикетку. Не створюйте дубль.');
+    }
+  }
   if (session) {
     await handleSessionInput(bot, chatId, session.mode === 'await_order_input' ? rawText : text, session, lambdaEvent,
       { bankCard: monobankCardOperator(message) });
@@ -2620,6 +2650,11 @@ async function handleCallback(bot, callback, lambdaEvent) {
     let shipment = session?.mode === 'confirm_nova_poshta_ttn' && session.orderId === id
       ? session.shipment
       : null;
+    const shownLabel = callback.message?.text?.match(/(?:^|\n)🏷\s*Напис на етикетці:\s*(.+)/u)?.[1]?.trim();
+    if ((session?.orderId === id && session.mode === 'await_np_description') ||
+        (shipment && shownLabel && shownLabel !== shipment.description)) {
+      return bot.sendMessage(chatId,'Напис змінюється або вже змінився. Підтвердіть останній перегляд. ТТН не створено.');
+    }
     if (eligibleLinkedCheckout(order) || shipment?.linkedCheckout || callbackParts.length !== 2) {
       const currentStamp = shipment?.linkedCheckout;
       if (!currentStamp || !shipment.weight || callbackParts.length !== 3 ||
@@ -2752,6 +2787,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
       const updated = {
         ...attached,
         novaPoshtaRef: waybill.ref,
+        novaPoshtaLabel: { ttn: waybill.ttn, text: waybill.labelText },
         novaPoshtaDeliveryCost: waybill.deliveryCost,
         novaPoshtaEstimatedDeliveryDate: waybill.estimatedDeliveryDate,
         novaPoshtaCreatedAt: new Date().toISOString()

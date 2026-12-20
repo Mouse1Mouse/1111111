@@ -71,6 +71,8 @@ export function createPackingLabelDocument(order, ttn = '') {
   ${itemLines}
   <line x1="50" y1="865" x2="950" y2="865" stroke="#000" stroke-width="3"/>
   <text x="50" y="920" class="ttn">ТТН: ${escapeXml(cleanText(ttn, 30))}</text>
+  ${ttn && order?.novaPoshtaLabel?.ttn === ttn
+    ? `<text x="50" y="963" class="section" style="font-size:27px">Напис: ${escapeXml(cleanText(order.novaPoshtaLabel.text,36))}</text>` : ''}
 </svg>`;
 
   return {

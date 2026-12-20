@@ -31,6 +31,7 @@ export function compactCard(order, state = {}, details = false) {
     '💰 ' + order.totalAmount + ' грн',
     site ? 'Банк: ' + shortStatus(order) : 'Аванс: ' + order.prepaymentAmount + ' грн · залишок: ' + order.codAmount + ' грн',
     order.ttn ? '🚚 ТТН ' + h(order.ttn) + ' · ' + (carrier[state.carrier] || 'створено') : '',
+    order.ttn && order.novaPoshtaLabel?.ttn===order.ttn ? '🏷 Передано в Нову пошту: ' + h(order.novaPoshtaLabel.text) : '',
     details && order.comments ? h(order.comments) : '',
     details && order.email ? h(order.email) : ''
   ];

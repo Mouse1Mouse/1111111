@@ -2,6 +2,13 @@ import { readCarrier } from './delivery-audit.js';
 import { kyivDay } from './fiscal-shift.js';
 import { dayBefore, validId } from './ops-store.js';
 
+// Keep carrier document state separate from a cancelled sale or a temporary outage.
+export function hubCarrier(hit) {
+  if(hit?.code==='2')return 'deleted';
+  if(hit?.code==='3')return 'not_found';
+  return !hit || ['unknown','unavailable'].includes(hit.status) ? '' : hit.status;
+}
+
 // Display-only lookup. Older shipments must not become today's sales or trigger
 // receipt checks, so never feed these results into the scheduled audit journal.
 export async function trackShipments(index, recent, state, env, now, lookup=readCarrier) {
@@ -29,7 +36,8 @@ export async function trackShipments(index, recent, state, env, now, lookup=read
         const result=await lookup(batch,env);
         for(const number of batch){
           const hit=result.get(number);
-          if(hit && hit.status!=='unknown' && hit.status!=='unavailable')found.set(number,hit);
+          const status=hubCarrier(hit);
+          if(status)found.set(number,{...hit,status});
         }
       } catch { /* Partial results are flagged; retain the last verified state. */ }
     }

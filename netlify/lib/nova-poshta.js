@@ -747,6 +747,7 @@ export async function createNovaPoshtaWaybill(shipment, options = {}) {
   if (!document?.IntDocNumber || !document?.Ref) throw new Error('nova_poshta_waybill_missing');
   return {
     ttn: cleanText(document.IntDocNumber, 40),
+    labelText: payload.InfoRegClientBarcodes,
     ref: cleanText(document.Ref, 60),
     deliveryCost: positiveNumber(document.CostOnSite, 0),
     estimatedDeliveryDate: cleanText(document.EstimatedDeliveryDate, 40),

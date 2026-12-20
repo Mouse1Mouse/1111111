@@ -5,7 +5,7 @@ export type Row = {
   first:string; final:string; checked:string; warning:string
   issued?:string; shipped?:string; pickup?:boolean; pickupSince?:string; received?:string; refused?:string; returned?:string
   editable?:boolean; updated?:string; cancelledAt?:string; carrierAt?:string; checkboxAt?:string
-  trackingMiss?:boolean
+  trackingMiss?:boolean; label?:string
 }
 type Tracking={asOf:string;missing:number;updates:{id:string;ttn:string;carrier:string;pickup:boolean}[]}
 export type Session = {token:string; expires:number}
@@ -39,16 +39,16 @@ export const date = (d:string,full=false) => d ? new Date(d).toLocaleString('uk-
 export const digits = (s:string) => s.replace(/\D/g,'')
 export const customer = (r:Row) => digits(r.phone).slice(-9) || r.id
 export const initials = (name:string) => name.trim().split(/\s+/).slice(0,2).map(s=>s[0]).join('').toUpperCase() || 'М'
-export const states = ['Нові','ТТН створено','У дорозі','Отримано','Відмова','Скасовано','Повернення','Уточнюється','На пошті']
+export const states = ['Нові','ТТН створено','У дорозі','Отримано','Відмова','Скасовано','Повернення','Уточнюється','На пошті','ТТН видалено','ТТН не знайдено']
 export const status = (r:Row) => r.cancelled ? 5 : r.project==='returned' ? 6 : r.pickup && r.carrier==='transit' ? 8 :
-  ({received:3,refused:4,transit:2,prepared:1,unavailable:7,unknown:7} as Record<string,number>)[r.carrier] ?? (r.ttn ? 1 : 0)
+  ({received:3,refused:4,transit:2,prepared:1,unavailable:7,unknown:7,deleted:9,not_found:10} as Record<string,number>)[r.carrier] ?? (r.ttn ? 1 : 0)
 export function matches(r:Row,term:string) {
   const raw = term.trim().toLowerCase()
   if (/^[\d ()+-]+$/.test(raw) && digits(raw)) {
     const n=digits(raw)
     return [digits(r.phone),r.ttn,r.number,r.id].some(v=>v.includes(n))
   }
-  return [r.name,r.id,r.handle,r.city,r.color,r.items,r.number].join(' ').toLowerCase().includes(raw.replace(/^@/,''))
+  return [r.name,r.id,r.handle,r.city,r.color,r.label,r.items,r.number].join(' ').toLowerCase().includes(raw.replace(/^@/,''))
 }
 
 export async function api<T>(action:string, data:object={}):Promise<T> {

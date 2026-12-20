@@ -459,7 +459,9 @@ export function formatOrderHtml(order, { receiptInstructions = false } = {}) {
     `📧 ${email}`,
     ...(order.city ? [`🏙 Місто: ${escapeHtml(order.city)}`] : []),
     ...(order.branch ? [`📦 Відділення: ${escapeHtml(order.branch)}`] : []),
-    ...(order.color ? [`🎨 Колір для ТТН: ${escapeHtml(order.color)}`] : []),
+    ...(order.ttn && order.novaPoshtaLabel?.ttn === order.ttn
+      ? [`🏷 Передано в Нову пошту: <b>${escapeHtml(order.novaPoshtaLabel.text)}</b>`]
+      : order.color ? [`🎨 ${order.ttn ? 'Колір у картці' : 'Колір для ТТН'}: ${escapeHtml(order.color)}`] : []),
     `🛏 ${escapeHtml(order.itemsSummary)}`,
     `💰 Повна сума: <b>${order.totalAmount.toFixed(2)} грн</b>`,
     `🏦 Передоплата Monobank: <b>${order.prepaymentAmount.toFixed(2)} грн</b> ${order.monobankPrepaymentEvidence?.confirmed === true

@@ -51,6 +51,16 @@ test('tracking handles partial replies',async()=>{
   assert.equal(result.updates[1].carrier,'received');
 });
 
+test('a deleted TTN, a missing number and an offline carrier are distinct in Hub',async()=>{
+  const third={...current,id:'MIVA-IG-261219-A00005',ttn:'20000000000005'};
+  const result=await trackShipments(null,[older,current,third],null,env,now,async()=>new Map([
+    [older.ttn,{status:'unavailable',code:'2'}],[current.ttn,{status:'unavailable',code:'3'}]
+  ]));
+  assert.deepEqual(result.updates.map(x=>x.carrier),['deleted','not_found','']);
+  assert.equal(result.missing,1);
+  assert.deepEqual(result.include,[third.id]);
+});
+
 test('archive lookup requires an operator and only sends the saved TTN to the carrier',async t=>{
   const store=fakeStore();
   await store.setJSON('orders/'+older.id+'.json',older);

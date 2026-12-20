@@ -88,6 +88,9 @@ export function Details({r,history,token,tracked}:{r:Row;history:()=>void;token:
     <section><h3>Доставка · {states[status(r)]}</h3>
       <p>{[r.city,r.branch].filter(Boolean).join(', ')}</p>
       {r.ttn ? <CopyText value={r.ttn}/> : 'ТТН не вказана'}
+      {r.label&&<p>Передано в Нову пошту: <b>{r.label}</b></p>}
+      {r.carrier==='deleted'&&<small>Нова пошта підтвердила видалення накладної. Картка замовлення збережена.</small>}
+      {r.carrier==='not_found'&&<small>Нова пошта не знайшла цей номер. Це не підтвердження видалення.</small>}
       {r.ttn&&<small>Нова пошта · {r.carrierAt?date(r.carrierAt,true)+' за Києвом':'немає часу підтвердження'}</small>}
       {r.trackingMiss&&<small>Не вдалося оновити статус цієї ТТН.</small>}
       {!demo && !r.cancelled && r.ttn && <button className="link" disabled={checking} onClick={check}>

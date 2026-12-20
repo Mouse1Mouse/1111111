@@ -77,6 +77,7 @@ The full order value is the total price of all goods. The IBAN prepayment is com
 The COD amount is the remaining amount that the customer will pay through NovaPay; keep it separate from the full value.
 Preserve product names, fabric, color, sizes, quantity and price in Ukrainian when visible.
 Extract the selected color or print separately into color when it is explicit. Do not infer it from a product photo or a generic product name.
+Keep an explicit shade or print code with the color, including leading zeroes, e.g. "Моховий33" or "Бордо 003". Never invent a code or take digits from sizes, prices, a branch or an order number.
 For products, preserve one of these exact types when it is visible: комплект постільної білизни, підковдра, наволочки, простирадло, простирадло на резинці.
 Always preserve the exact size (for example 50×70, 145×220 or 160×200×30) because it is used to select the CheckBox catalog article.
 For bedding sets, preserve the exact set label when visible: півтораспальний, двоспальний, Євро, Євро двоспальний, сімейний or індивідуальний розмір.
