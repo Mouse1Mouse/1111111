@@ -24,6 +24,7 @@ import {
   statusLabel,
   updateOrderDetails
 } from '../lib/order-core.js';
+import { INDIVIDUAL_SET } from '../lib/product-catalog.js';
 import {
   applyPrepaymentChoice,
   extractOrderFromImage,
@@ -884,6 +885,8 @@ async function promptForSettlementChoice(
   return true;
 }
 
+const isIndividualSet = preview => preview?.fiscalItems?.[0]?.sku === INDIVIDUAL_SET.sku;
+
 const LINKED_ITEM_QUESTIONS = {
   product: 'Уточніть назву товару в картці — бот не зміг визначити позицію для чека.',
   quantity: 'Уточніть кількість у картці — запишіть, скільки штук кожної позиції.',
@@ -911,6 +914,9 @@ function shipmentPreviewHtml(shipment) {
         ? (shipment.linkedCheckout.sendEmail ? '📧 Надіслати обидва чеки через Checkbox: ' : '📧 Надсилання вимкнено · перевірте адресу: ') +
           escapeHtml(shipment.linkedCheckout.email) : null,
       `🧾 Уже отриманий аванс: <b>${money(shipment.linkedCheckout.prepaymentKopecks / 100)}</b>`,
+      isIndividualSet(shipment.linkedCheckout)
+        ? `🧵 Підтверджуєте 1 індивідуальний комплект за ${money(shipment.totalAmount)} з усіма складовими. Якщо щось продається окремо — виправте товари перед створенням ТТН.`
+        : null,
       LINKED_ITEM_QUESTIONS[shipment.linkedCheckout.fiscalIssue]
         ? `⚠️ ${LINKED_ITEM_QUESTIONS[shipment.linkedCheckout.fiscalIssue]} Можна створити лише ТТН; чек і проєкт створено не буде.`
         : linkedAdvancePaused()
@@ -970,11 +976,13 @@ function shipmentPreviewKeyboard(shipment) {
         callback_data:'np_email:' + preview.nonce + ':' + shipment.orderId}]);
     }
     const confirmation = shipment.linkedCheckout?.nonce ? `${shipment.linkedCheckout.nonce}:` : '';
-    if (shipment.linkedCheckout?.fiscalIssue) {
+    if (preview?.fiscalIssue || isIndividualSet(preview)) {
       rows.push([{ text: '✏️ Уточнити товар у картці', callback_data: `order_edit:${shipment.orderId}` }]);
     }
-    rows.push([{ text: shipment.linkedCheckout?.fiscalIssue ? '🚚 Створити лише ТТН' : '✅ Підтвердити й створити ТТН',
-      callback_data: `np_create:${confirmation}${shipment.orderId}` }]);
+    rows.push([{ text: preview?.fiscalIssue ? '🚚 Створити лише ТТН'
+      : isIndividualSet(preview) ? '✅ 1 комплект за ' + money(shipment.totalAmount) + ' — створити ТТН'
+      : '✅ Підтвердити й створити ТТН',
+      callback_data: `${isIndividualSet(preview) ? 'np_bundle' : 'np_create'}:${confirmation}${shipment.orderId}` }]);
   }
   rows.push([{ text: '📤 Змінити відділення відправки', callback_data: `np_sender:${shipment.orderId}` }]);
   rows.push([{ text: '❌ Скасувати', callback_data: `np_cancel:${shipment.orderId}` }]);
@@ -2661,7 +2669,7 @@ async function handleCallback(bot, callback, lambdaEvent) {
     return sendShipmentPreview(bot,chatId,{...session,shipment:next},callback.message.message_id);
   }
 
-  if (action === 'np_create') {
+  if (action === 'np_create' || action === 'np_bundle') {
     const session = await getSessionForModes(chatId, ['confirm_nova_poshta_ttn']);
     const messageId = callback.message?.message_id;
     if (order.ttn) {
@@ -2683,9 +2691,10 @@ async function handleCallback(bot, callback, lambdaEvent) {
         (shipment && shownLabel && shownLabel !== shipment.description)) {
       return bot.sendMessage(chatId,'Напис змінюється або вже змінився. Підтвердіть останній перегляд. ТТН не створено.');
     }
-    if (eligibleLinkedCheckout(order) || shipment?.linkedCheckout || callbackParts.length !== 2) {
+    if (action === 'np_bundle' || eligibleLinkedCheckout(order) || shipment?.linkedCheckout || callbackParts.length !== 2) {
       const currentStamp = shipment?.linkedCheckout;
-      if (!currentStamp || !shipment.weight || callbackParts.length !== 3 ||
+      if (!currentStamp || isIndividualSet(currentStamp) !== (action === 'np_bundle') ||
+          !shipment.weight || callbackParts.length !== 3 ||
           !/^[A-Za-z0-9_-]{12}$/u.test(currentStamp.nonce ?? '') || !safeEqual(currentStamp.nonce, callbackParts[1]) ||
           !acceptLinkedCheckoutAdvance(order, shipment, {
         operatorAuthorized: isPrivateBankOperator(cardOperator)

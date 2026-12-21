@@ -1,7 +1,7 @@
 import { exactKopecks } from './exact-kopecks.js';
 import { ORDER_STATUSES } from './order-core.js';
 import { parseUniqueJson } from './parse-unique-json.js';
-import { getCatalogProduct, matchOrderSummaryToCatalog } from './product-catalog.js';
+import { getCatalogProduct, matchOrderSummaryToCatalog, INDIVIDUAL_SET, quotedIndividualSet } from './product-catalog.js';
 
 // https://api.checkbox.ua/api/openapi.json and Checkbox's Nova Post example:
 // https://wiki.checkbox.ua/uk/api/np_eng#linking-a-waybill-ttn-to-a-cash-on-delivery-receipt
@@ -88,8 +88,11 @@ function copyGoods(goods, taxCode, totalKopecks) {
         !Number.isInteger(item.quantity) || item.quantity < 1000 || item.quantity > 99000 || item.quantity % 1000 ||
         !only(item.good, ['code', 'name', 'price', 'tax'])) return null;
     const { code, name, price, tax } = item.good;
-    const known = typeof code === 'string' ? getCatalogProduct(code) : null;
-    if (!known || known.size === 'custom' || name !== known.name || !cents(price) || price !== exactKopecks(known.price) ||
+    const bundle = code === INDIVIDUAL_SET.sku;
+    if (bundle && (goods.length !== 1 || item.quantity !== 1000 || price <= 100)) return null;
+    const known = bundle ? INDIVIDUAL_SET : typeof code === 'string' ? getCatalogProduct(code) : null;
+    if (!known || known.size === 'custom' || name !== known.name || !cents(price) ||
+        price !== (bundle ? totalKopecks : exactKopecks(known.price)) ||
         !Array.isArray(tax) || tax.length !== 1 || tax[0] !== taxCode) return null;
     total += BigInt(price) * BigInt(item.quantity / 1000);
     copied.push({ good: { code, name, price, tax: [taxCode] }, quantity: item.quantity, is_return: false });
@@ -118,6 +121,8 @@ export function buildCheckboxLinkedDeliveryPlan({
     : { status: 'matched', items: fiscalItems };
   if (catalog.status !== 'matched' || !Array.isArray(catalog.items)) return null;
   if (catalog.items.some(item => !record(item))) return null;
+  if (catalog.items.some(item => item.sku === INDIVIDUAL_SET.sku) &&
+      (!fiscalItems || !quotedIndividualSet(order.itemsSummary, order.totalAmount))) return null;
   const goods = copyGoods(catalog.items.map(item => ({
     good: { code: item.sku, name: item.name, price: exactKopecks(item.unitPrice), tax: [taxCode] },
     quantity: item.quantity * 1000, is_return: false

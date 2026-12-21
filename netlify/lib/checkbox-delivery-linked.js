@@ -4,7 +4,7 @@ import { exactKopecks } from './exact-kopecks.js';
 import { kyivClock, kyivDay } from './fiscal-shift.js';
 import { claimLinkedShiftOpen } from './nova-poshta-claim.js';
 import { ORDER_STATUSES, markPrepaymentReceived } from './order-core.js';
-import { BASE_FISCAL_CATALOG, matchOrderSummaryToCatalog } from './product-catalog.js';
+import { BASE_FISCAL_CATALOG, matchOrderSummaryToCatalog, quotedIndividualSet } from './product-catalog.js';
 import {
   buildCheckboxLinkedDeliveryPlan, createCheckboxAdvanceReceipt, createCheckboxLinkedDeliveryProject,
   ETTN_AMOUNT_MISMATCH_MESSAGE, probeCheckboxAdvanceReceipt, probeCheckboxProjectRecovery, probeCheckboxRecovery,
@@ -149,7 +149,9 @@ export function linkedCheckoutPreview(order, shipment, options = {}) {
   if (shipment?.orderId !== order.id || exactKopecks(shipment.totalAmount) !== sums.totalKopecks ||
       exactKopecks(shipment.codAmount) !== sums.codKopecks || !/^380\d{9}$/u.test(senderPhone)) return null;
   const start = (options.env ?? process.env).MIVA_CHECKBOX_LINKED_START_AT;
-  const catalog = matchOrderSummaryToCatalog(order.itemsSummary, sums.totalKopecks / 100, { mode: BASE_FISCAL_CATALOG });
+  const bundle = quotedIndividualSet(order.itemsSummary, order.totalAmount);
+  const catalog = bundle ? { items: [bundle], issue: null }
+    : matchOrderSummaryToCatalog(order.itemsSummary, sums.totalKopecks / 100, { mode: BASE_FISCAL_CATALOG });
   const fiscalItems = catalog.items.map(({ sku, name, quantity, unitPrice }) => ({ sku, name, quantity, unitPrice }));
   const email = typeof order.email === 'string' && order.email.length <= 160 &&
     /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,63}$/iu.test(order.email) ? order.email : null;

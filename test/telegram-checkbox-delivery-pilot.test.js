@@ -4,13 +4,16 @@ import { handler } from '../netlify/functions/telegram-webhook.js';
 import { createOrder } from '../netlify/lib/order-core.js';
 import { checkboxDeliveryAdvanceId } from '../netlify/lib/checkbox-delivery-linked-attempt.js';
 import { linkedCheckoutPreview } from '../netlify/lib/checkbox-delivery-linked.js';
+import { quotedIndividualSet } from '../netlify/lib/product-catalog.js';
+
+const customSummary = 'Комплект постільної білизни, індивідуальний розмір: підковдра 190х220; наволочки (2 шт) 50/70; простирадло 220х260; додаткова підковдра 155х210. Загальна вартість: 2700 грн';
 
 async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongChain = false, callback,
   stale = false, mutateDuringCarrier = false, createdBeforeCutover = false, closedShift = false,
-  advancePaused = false, fittedEuro = false, sendEmail = false } = {}) {
+  advancePaused = false, fittedEuro = false, sendEmail = false, bundle = false } = {}) {
   const mixed = mode === 'linked';
-  const total = fittedEuro ? 2250 : 1750;
-  const advance = mixed ? 200 : 0;
+  const total = bundle ? 2700 : fittedEuro ? 2250 : 1750;
+  const advance = bundle ? 1350 : mixed ? 200 : 0;
   const cod = total - advance;
   const id = mixed ? 'MIVA-SYNTHETIC-LINKED' : 'MIVA-SYNTHETIC-COD';
   const ttn = '20450000000011';
@@ -25,7 +28,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
   const attemptKey = `actions/checkbox-delivery/${ttn}.json`;
   const nonce = 'validNonce12';
   const order = createOrder({ id, customerName: 'Synthetic customer', phone: '+380671111111',
-    email:'test@example.com', itemsSummary: fittedEuro
+    email:'test@example.com', itemsSummary: bundle ? customSummary : fittedEuro
       ? 'комплект постільної білизни, Євро; наволочки (2 шт), 50/70; простирадло на резинці, 165/200/25; 2250 грн'
       : 'Комплект постільної білизни двоспальний', totalAmount: total, prepaymentAmount: advance },
   createdBeforeCutover ? { now: new Date(Date.now() - 3_600_000).toISOString() } : {});
@@ -45,7 +48,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
   const data = new Map(), messages = [], outbound = [], waybills = [];
   const advanceDone = {
     id: advanceId, shift_id: shiftId, cash_register_id: registerId, type: 'SELL', status: 'DONE',
-    total_sum: 20000, total_payment: 20000, total_rest: 0, payments: [{ type: 'CASHLESS', value: 20000 }],
+    total_sum: advance * 100, total_payment: advance * 100, total_rest: 0, payments: [{ type: 'CASHLESS', value: advance * 100 }],
     pre_payment_relation_id: relationId, fiscal_code: '1234567890', fiscal_date: new Date().toISOString()
   };
   let version = 0, updateId = 700;
@@ -121,10 +124,11 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
         assert.equal(JSON.parse(data.get(attemptKey).text).state, 'advance_reserved');
         const payload = JSON.parse(options.body);
         assert.equal(payload.id, advanceId);
-        assert.deepEqual(payload.goods.map(({ good, quantity }) => [good.code, good.price, quantity]), fittedEuro
+        assert.deepEqual(payload.goods.map(({ good, quantity }) => [good.code, good.price, quantity]), bundle
+          ? [['MIVA-BED-INDIVIDUAL', 270000, 1000]] : fittedEuro
           ? [['MIVA-BED-EURO', 180000, 1000], ['MIVA-SHEET-FITTED-TIER-450', 45000, 1000]]
           : [['MIVA-BED-200', 175000, 1000]]);
-        assert.equal(payload.payments[0].value, 20000);
+        assert.equal(payload.payments[0].value, advance * 100);
         assert.equal(payload.ettn, ttn);
         assert.deepEqual(payload.delivery,sendEmail ? {emails:['test@example.com']} : undefined);
         if (advanceStatus === 'unknown') throw new Error('simulated lost fiscal reply');
@@ -137,7 +141,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
       }
       if (url.pathname === `/api/v1/prepayment-receipts/${relationId}`) {
         return Response.json({ relation_id: relationId, pre_payment_status: 'PARTIAL_PAID', total_sum: total * 100,
-          paid_sum: 20000, left_to_pay: (cod - (wrongChain ? 1 : 0)) * 100, receipt_chain: { pre_payment_receipts: [advanceId] } });
+          paid_sum: advance * 100, left_to_pay: (cod - (wrongChain ? 1 : 0)) * 100, receipt_chain: { pre_payment_receipts: [advanceId] } });
       }
       assert.equal(url.pathname, '/api/v1/ettn/prepayment', 'never sell or send a manual receipt');
       assert.equal(method, 'POST');
@@ -170,7 +174,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
   body: JSON.stringify({ update_id: ++updateId, ...payload }) });
   const type = text => update({message:{chat:{id:42,type:'private'},from:{id:42,is_bot:false},text,message_id:8}});
   const click = (action, suppliedNonce = shipment.linkedCheckout ? nonce : undefined) => update({ callback_query: { id: 'synthetic',
-    data: `${action}:${['np_create','np_email'].includes(action) && suppliedNonce ? `${suppliedNonce}:` : ''}${id}`,
+    data: `${action}:${['np_create','np_bundle','np_email'].includes(action) && suppliedNonce ? `${suppliedNonce}:` : ''}${id}`,
     from: { id: 42, is_bot: false }, message: { chat: { id: 42, type: 'private' }, message_id: 7 } } });
   try {
     if (callback) {
@@ -280,6 +284,35 @@ test('same Telegram click attests the card advance, issues it and links the actu
     assert.doesNotMatch(JSON.stringify(messages), /mono_card:|novapay_check:|cb_ettn_status:/u);
   }
 }));
+
+test('one individual set: explicitly attest the 2700 bundle once, link 1350 advance and 1350 COD', () => checkoutFixture({
+  mode: 'linked', bundle: true, callback: async ({ click, messages, outbound, data, attemptKey }) => {
+    await click('np_pack:2');
+    const preview = messages.at(-1);
+    const nonce = JSON.parse(data.get('sessions/42.json').text).shipment.linkedCheckout.nonce;
+    assert.match(preview.text, /1 індивідуальний комплект за 2700\.00 грн/u);
+    assert.ok(preview.reply_markup.inline_keyboard.flat().some(button =>
+      button.callback_data.startsWith('np_bundle:' + nonce + ':') && button.text.includes('1 комплект')));
+    await click('np_create', nonce);
+    await click('np_bundle');
+    assert.deepEqual(outbound, []);
+    await click('np_bundle', nonce);
+    assert.equal(JSON.parse(data.get(attemptKey).text).state, 'created');
+    assert.match(messages.at(-2).text, /Аванс фіскалізовано.*Проєкт на залишок прив’язано/u);
+    await click('np_bundle', nonce);
+    for (const path of ['waybill','/api/v1/prepayment-receipts','/api/v1/ettn/prepayment']) {
+      assert.equal(outbound.filter(p => p === path).length, 1);
+    }
+  }
+}));
+
+test('an individual set cannot absorb another product, quantity, conflicting price or placeholder', () => {
+  for (const summary of [customSummary.replace('2700','2750'), customSummary.replace('155х210','155х210 за 900 грн'),
+    '2 ' + customSummary, customSummary + '; рушники', 'Комплект двоспальний', 'Комплект індивідуальний розмір + плед']) {
+    assert.equal(quotedIndividualSet(summary, 2700), null);
+  }
+  assert.equal(quotedIndividualSet('Комплект індивідуальний розмір', 1), null);
+});
 
 test('Telegram links a Euro set and a 165x200x25 fitted sheet with a 200 advance and 2050 due', () => checkoutFixture({
   mode: 'linked', fittedEuro: true, callback: async ({ click, messages, outbound, data, attemptKey }) => {

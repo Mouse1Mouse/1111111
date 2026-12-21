@@ -68,6 +68,32 @@ export const SOTA_PRODUCT_CATALOG = Object.freeze([
 // Price tiers are catalog articles, not dimensions. Keep legacy SKUs for
 // already signed fiscal plans; never use an arbitrary residual as a price.
 export const BASE_FISCAL_CATALOG = 'base_v1';
+// The old CUSTOM placeholder has no agreed price. Only a single quoted
+// bundle, explicitly shown to the operator, can use the order's full amount.
+export const INDIVIDUAL_SET = Object.freeze({
+  sku: 'MIVA-BED-INDIVIDUAL', name: 'Комплект постільної білизни — індивідуальний розмір',
+  unit: 'шт', group: 'Постіль'
+});
+
+export function quotedIndividualSet(summary, totalAmount) {
+  if (typeof summary !== 'string' || summary.length > 1200) return null;
+  const text = normalize(summary);
+  const header = /^(?:1\s*(?:шт\.?\s*)?)?комплект(?: постільної білизни)?[ ,:-]+(?:індивідуальний|нестандартний) розмір(?=$|[\s,;:.-])/u;
+  if (!header.test(text)) return null;
+  const total = exactKopecks(totalAmount);
+  if (!total || total <= 100 || total > 999999999) return null;
+  const body = text.replace(header, '').replace(/^[\s,;:.-]+/u, '');
+  const quote = body.match(/(?:^|[\s,;.])(?:загальна вартість|загальна сума|вартість комплекту|разом)\s*[:=-]?\s*([\d ]+(?:[.,]\d{1,2})?)\s*(?:грн|₴)\.?$/u);
+  if (quote && exactKopecks(quote[1]) !== total) return null;
+  // Only bedding components and sizes. Never treat a free-form extra,
+  // another set, a separate price or a leftover balance as part of the set.
+  const parts = body.slice(0, quote?.index ?? body.length).replace(/[ ,;.]+$/u, '');
+  const component = /^(?:підковдра|додаткова підковдра|простирадло(?: на (?:резинці|гумці))?|наволочки(?:\s*\(?2\s*шт\.?\)?)?)\s*[:,-]?\s*\d{2,3}\s*x\s*\d{2,3}(?:\s*x\s*\d{1,2})?(?:\s*см)?$/u;
+  const lines = parts ? parts.split(/\s*;\s*/u) : [];
+  if (lines.some(line => !component.test(line)) ||
+      new Set(lines.map(line => line.split(' ')[0])).size !== lines.length) return null;
+  return fiscalLine(INDIVIDUAL_SET, 1, total / 100);
+}
 const FITTED_TARIFFS = Object.freeze([250, 450].map(price =>
   product(`MIVA-SHEET-FITTED-TIER-${price}`, 'Простирадло на резинці', price, 'fitted_sheet_tariff', 'standard')));
 const CATALOG_BY_SKU = new Map([...SOTA_PRODUCT_CATALOG, ...FITTED_TARIFFS].map(item => [item.sku, item]));
