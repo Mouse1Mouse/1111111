@@ -73,8 +73,19 @@ export async function getOrder(id) {
   return store().get(`orders/${id}.json`, { type: 'json' });
 }
 
-export async function saveOrder(order) {
-  await store().setJSON(`orders/${order.id}.json`, order);
+export async function saveOrder(order, previousDraft) {
+  const key = `orders/${order.id}.json`;
+  if (previousDraft && !previousDraft.ttn) {
+    // A delayed edit or manual TTN must not overwrite a concurrent cancellation.
+    const snapshot = await store().getWithMetadata(key, {type:'json'});
+    const current = snapshot?.data;
+    if (!snapshot?.etag || current?.id !== previousDraft.id || current.ttn || current.cancelledAt ||
+        current.status === 'cancelled' || current.updatedAt !== previousDraft.updatedAt) throw new Error('Order changed');
+    const saved = await store().setJSON(key,order,{onlyIfMatch:snapshot.etag});
+    if (!saved.modified || !saved.etag) throw new Error('Order changed');
+    return order;
+  }
+  await store().setJSON(key, order);
   return order;
 }
 

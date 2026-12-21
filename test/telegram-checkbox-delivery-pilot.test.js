@@ -10,12 +10,12 @@ const customSummary = 'Комплект постільної білизни, і�
 
 async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongChain = false, callback,
   stale = false, mutateDuringCarrier = false, createdBeforeCutover = false, closedShift = false,
-  advancePaused = false, fittedEuro = false, sendEmail = false, bundle = false } = {}) {
+  advancePaused = false, fittedEuro = false, sendEmail = false, bundle = false, draftTest = false, onExtract } = {}) {
   const mixed = mode === 'linked';
   const total = bundle ? 2700 : fittedEuro ? 2250 : 1750;
   const advance = bundle ? 1350 : mixed ? 200 : 0;
   const cod = total - advance;
-  const id = mixed ? 'MIVA-SYNTHETIC-LINKED' : 'MIVA-SYNTHETIC-COD';
+  const id = draftTest ? 'MIVA-IG-261221-00FADE' : mixed ? 'MIVA-SYNTHETIC-LINKED' : 'MIVA-SYNTHETIC-COD';
   const ttn = '20450000000011';
   const registerId = 'c3798eba-1e60-4570-9071-5a1a8956bb84';
   const fiscalNumber = '4999000002';
@@ -32,6 +32,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
       ? 'комплект постільної білизни, Євро; наволочки (2 шт), 50/70; простирадло на резинці, 165/200/25; 2250 грн'
       : 'Комплект постільної білизни двоспальний', totalAmount: total, prepaymentAmount: advance },
   createdBeforeCutover ? { now: new Date(Date.now() - 3_600_000).toISOString() } : {});
+  if (draftTest) order.createdByChatId = '42';
   const settings = { TELEGRAM_WEBHOOK_SECRET: 'synthetic-secret', TELEGRAM_BOT_TOKEN: 'synthetic-bot',
     TELEGRAM_OPERATOR_CHAT_IDS: '42,99', MIVA_MONOBANK_OPERATOR_CHAT_IDS: '42,99',
     NOVA_POSHTA_API_KEY: 'synthetic-carrier-key', MIVA_CHECKBOX_DELIVERY_PILOT: mixed ? undefined : `${id}@${new Date(Date.now() - 10_000).toISOString()}`,
@@ -40,6 +41,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     MIVA_CHECKBOX_DELIVERY_CASH_REGISTER_ID: mixed ? undefined : registerId, MIVA_CHECKBOX_DELIVERY_TAX_CODE: '8',
     MIVA_CHECKBOX_LINKED_FISCAL_REGISTER: mixed ? fiscalNumber : undefined,
     CHECKBOX_CASHIER_PIN: '654321', CHECKBOX_LICENSE_KEY: 'synthetic-cashier-license', NETLIFY_BLOBS_CONTEXT: undefined };
+  if(onExtract) Object.assign(settings,{OPENAI_API_KEY:'synthetic',OPENAI_BASE_URL:'https://synthetic-ai.invalid'});
   const previous = Object.fromEntries(Object.keys(settings).map(name => [name, process.env[name]]));
   for (const [name, value] of Object.entries(settings)) {
     if (value === undefined) delete process.env[name]; else process.env[name] = value;
@@ -70,6 +72,10 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
   globalThis.fetch = async (target, options = {}) => {
     const url = new URL(String(target)), method = options.method?.toUpperCase() ?? 'GET';
     const headers = new Headers(options.headers);
+    if (url.hostname === 'synthetic-ai.invalid' && onExtract) {
+      onExtract(data);
+      return Response.json({output:[{content:[{type:'output_text',text:JSON.stringify(order)}]}]});
+    }
     if (url.hostname === 'api.netlify.com') {
       assert.equal(headers.get('authorization'), 'Bearer synthetic-blob-token');
       assert.match(url.pathname, new RegExp(`/api/v1/blobs/${siteId}/site:miva-instagram-orders/`));
@@ -77,7 +83,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
     }
     if (['ordinary-blobs.invalid', 'signed-storage.example.com'].includes(url.hostname)) {
       const path = decodeURIComponent(url.pathname);
-      const marker = /\/(orders|updates|actions|sessions|errors|ops)\//u.exec(path);
+      const marker = /\/(orders|updates|actions|sessions|errors|ops|prepayments)\//u.exec(path);
       assert.ok(marker, 'only expected journal/order/session paths');
       const key = path.slice(marker.index + 1);
       if (key === attemptKey) assert.equal(url.hostname, 'signed-storage.example.com');
@@ -203,6 +209,56 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
 }
 
 test('one Telegram confirmation saves the new waybill, reserves it, then requests one Checkbox project', checkoutFixture);
+
+for (const late of [false,true]) test('recognition only updates its live session: late='+late,()=>checkoutFixture({
+  draftTest:true,onExtract:data=>{if(late)data.delete('sessions/42.json')},
+  callback:async({type,data,outbound,messages})=>{
+    const sess=data.get('sessions/42.json');
+    sess.text=JSON.stringify({mode:'await_order_input',previewMessageId:7});
+    assert.equal((await type('Тестове замовлення постільної білизни 1750 грн')).statusCode,200);
+    if(late) assert.equal(data.has('sessions/42.json'),false);
+    else {
+      const current=JSON.parse(data.get('sessions/42.json').text);
+      assert.equal(current.mode,'confirm_ai_order');
+      assert.ok(messages.at(-1).reply_markup.inline_keyboard.flat().some(b=>b.callback_data==='discard:ai:'+current.draft.id));
+    }
+    assert.deepEqual(outbound,[]);
+  }
+}));
+
+for (const mode of ['inline','keyboard']) test('cancel a saved draft using '+mode+' and refuse replay',()=>checkoutFixture({
+  mode:'linked',draftTest:true,
+  callback:async({click,type,data,orderKey,messages,outbound})=>{
+    const sess=data.get('sessions/42.json');
+    sess.text=JSON.stringify({...JSON.parse(sess.text),updatedAt:new Date().toISOString(),previewMessageId:7});
+    const result=mode==='inline'?await click('card_cancel'):await type('❌ Скасувати');
+    assert.equal(result.statusCode,200);
+    assert.equal(JSON.parse(data.get(orderKey).text).status,'cancelled');
+    assert.equal(data.has('sessions/42.json'),false);
+    assert.match(messages.map(m=>m.text).join(' '),/Скасовано картку/);
+    data.set('sessions/42.json',sess);
+    await click('np_create');
+    assert.match(messages.at(-1).text,/скасовано/);
+    assert.deepEqual(outbound,[]);
+  }
+}));
+
+test('cancelling old draft cannot clear a different active session or cancel issued TTN',()=>checkoutFixture({
+  mode:'linked',draftTest:true,
+  callback:async({click,data,orderKey,messages,outbound})=>{
+    const current=data.get('sessions/42.json');
+    current.text=JSON.stringify({mode:'confirm_ai_order',draft:{id:'MIVA-IG-261221-ABC123'}});
+    await click('discard:ai');
+    assert.equal(data.get('sessions/42.json'),current);
+    const card=data.get(orderKey);
+    card.text=JSON.stringify({...JSON.parse(card.text),ttn:'20450000000011'});
+    await click('card_cancel');
+    assert.match(messages.at(-1).text,/Картку не скасовано/);
+    assert.equal(JSON.parse(data.get(orderKey).text).cancelledAt,null);
+    assert.equal(data.get('sessions/42.json'),current);
+    assert.deepEqual(outbound,[]);
+  }
+}));
 
 test('switching to 5 kg changes both seat and gross weight, never COD, label or declared value',()=>checkoutFixture({
   mode:'linked',advancePaused:true,

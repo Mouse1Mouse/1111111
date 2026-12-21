@@ -65,19 +65,29 @@ export function compactButtons(order, state = {}, details = false) {
 export async function warnDuplicate(store, bot, chat, order, confirmed = false) {
   const key = 'ops/duplicate/' + digest([order.phone,order.totalAmount,order.prepaymentAmount].join(':'));
   const now = Date.now();
-  const lock = await change(store,key,old => !old || now - old.time > 86400000
-    ? { id: order.id, time: now } : null);
   const recentOrders = await history(store,order.phone);
+  // A cancelled, unshipped draft must not block its corrected replacement.
+  const lock = await change(store,key,old => !old || now - old.time > 86400000 ||
+    recentOrders.some(row => row.id === old.id && row.cancelled && !row.ttn)
+    ? { id: order.id, time: now } : null);
   const same = recentOrders.find(o => o.id !== order.id && !o.cancelled &&
     o.totalAmount === order.totalAmount && now - Date.parse(o.createdAt) < 86400000);
   const previous = same?.id || lock.value.id;
   if (previous === order.id) return false;
   const proof = digest(JSON.stringify([order.id,order.phone,order.totalAmount,order.itemsSummary,previous])).slice(0,12);
+  const pending = !same?.ttn && validId(previous)
+    ? await read(store,'actions/create-ttn/' + previous + '.json') : null;
+  if (pending && pending.state !== 'cancelled_draft') {
+    await bot.sendMessage(chat,'⚠️ Створення попередньої ТТН ще не звірено. Не повторюйте замовлення. Перевірте накладну в Новій пошті.',
+      options([[button('Відкрити картку','ops:' + previous)], [button('Скасувати нову чернетку','opcancel:' + order.id)]]));
+    return true;
+  }
   if (confirmed === proof) return false;
   await bot.sendMessage(chat, '⚠️ За останню добу вже є схожа картка або спроба: ' + h(previous) +
     ' · ' + order.totalAmount + ' грн' + (same?.ttn ? ' · ТТН …' + h(same.ttn.slice(-4)) : '') +
-    '. Перевірте, чи це окреме замовлення. Нову ТТН не створено.',
-    options([[button('Переглянути','ops:' + previous)],
+    (same?.ttn && same.prepaymentAmount > 0 ? '. Для заміни ТТН не створюйте нову картку: аванс може пробитися повторно.' : '') +
+    ' Перевірте, чи це окреме замовлення. Нову ТТН не створено.',
+    options([[button('Відкрити попередню картку','ops:' + previous)],
       [button('Це інше замовлення','distinct:' + proof + ':' + order.id)], [button('Скасувати','opcancel:' + order.id)]]));
   return true;
 }
