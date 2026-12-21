@@ -2,6 +2,7 @@
 import React, { useEffect, useState, useRef } from "react";
 import { useCart } from "../context/CartContext";
 import { submitOrder } from "../submitOrder";
+import { checkoutPhone } from "../checkoutPhone";
 
 interface OrderFormProps {
   onBack: () => void;
@@ -30,6 +31,10 @@ export default function OrderForm({ onBack }: OrderFormProps) {
   const [orderSummary, setOrderSummary] = useState("");
   const [fullName, setFullName] = useState("");
   const [phone, setPhone] = useState("");
+  const checkedPhone = checkoutPhone(phone);
+  const [phoneTouched, setPhoneTouched] = useState(false);
+  const showPhoneError = Boolean((phoneTouched || phone) && checkedPhone.error);
+  const [savedForReview, setSavedForReview] = useState("");
   const [contact, setContact] = useState("");
   const [comments, setComments] = useState("");
 
@@ -163,7 +168,7 @@ export default function OrderForm({ onBack }: OrderFormProps) {
   // Check if form is valid
   const isFormValid = () => {
     return fullName.trim() && 
-           phone.trim() && 
+           checkedPhone.number &&
            contact.trim() && 
            selectedCityRef && selectedBranchRef &&
            items.length > 0;
@@ -191,7 +196,7 @@ export default function OrderForm({ onBack }: OrderFormProps) {
       }));
 
       const fields = {
-        orderId, fullName, phone, contact, city: selectedCityName, branch: selectedBranchName,
+        orderId, fullName, phone: checkedPhone.number, contact: contact.trim(), city: selectedCityName, branch: selectedBranchName,
         orderSummary, totalSum: totalSum.toString(), comments
       };
       // Check storage without replacing a previous order on failed submission.
@@ -211,9 +216,13 @@ export default function OrderForm({ onBack }: OrderFormProps) {
         })
         .join('\n\n');
 
-      const notified = await submitOrder(fields, detailedOrderSummary, orderItems);
+      const { registered, notified } = await submitOrder(fields, detailedOrderSummary, orderItems);
       accepted = true;
       clearCart();
+      if (!registered) {
+        setSavedForReview(orderId);
+        return;
+      }
       localStorage.setItem("orderData", orderData);
       localStorage.setItem("totalSum", totalSum.toString());
       if (!notified) console.warn("Order saved; Telegram delivery not fully confirmed");
@@ -229,6 +238,16 @@ export default function OrderForm({ onBack }: OrderFormProps) {
       setSubmitError("Не вдалося підтвердити замовлення. Кошик збережено. Перевірте зв’язок і уточніть у менеджера перед повторним надсиланням.");
     }
   };
+
+  if (savedForReview) return (
+    <div role="status" className="p-6 space-y-3 text-graphite">
+      <h2 className="text-xl font-semibold text-brandBrown">Заявку збережено</h2>
+      <p>Номер: <strong className="break-all">{savedForReview}</strong></p>
+      <p>Не вдалося підтвердити реєстрацію для оплати. Не оформлюйте замовлення повторно й не переказуйте кошти до уточнення.</p>
+      <p>Збережіть номер заявки та зв’яжіться з менеджером.</p>
+      <button type="button" className="text-brandBrown underline" onClick={onBack}>Повернутися до кошика</button>
+    </div>
+  );
 
   return (
     <div className="p-6">
@@ -271,11 +290,20 @@ export default function OrderForm({ onBack }: OrderFormProps) {
               name="phone"
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
+              onBlur={() => setPhoneTouched(true)}
+              autoComplete="tel"
+              maxLength={32}
+              aria-invalid={showPhoneError}
+              aria-describedby="checkout-phone-hint"
               required
               disabled={isSubmitting}
-              placeholder="+380..."
+              placeholder="0XX XXX XX XX"
               className="w-full border border-gray-300 rounded-lg p-3 focus:border-brandBrown focus:ring focus:ring-brandBrown/20 transition-colors disabled:bg-gray-100"
             />
+            <span id="checkout-phone-hint" aria-live="polite"
+              className={`mt-1 block text-sm ${showPhoneError ? "text-red-700" : "text-gray-600"}`}>
+              {showPhoneError ? checkedPhone.error : checkedPhone.number ? "" : "10 цифр від 0 або 12 цифр від +380."}
+            </span>
           </label>
 
           {/* Email для електронного чека */}

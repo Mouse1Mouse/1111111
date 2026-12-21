@@ -1,6 +1,7 @@
 import { connectOrderStore } from '../lib/order-store.js';
 import { db } from '../lib/ops-store.js';
 import { registerSiteOrder } from '../lib/site-orders.js';
+import { recordSiteDelivery } from '../lib/site-order-watch.js';
 
 const MAX_TELEGRAM_MESSAGE_LENGTH = 4096;
 
@@ -107,7 +108,7 @@ export const notifyHandler = async (event, store) => {
   }
 
   const botToken = process.env.TELEGRAM_BOT_TOKEN;
-  const chatIds = parseChatIds(process.env.TELEGRAM_CHAT_IDS);
+  const chatIds = [...new Set(parseChatIds(process.env.TELEGRAM_CHAT_IDS))];
 
   try {
     const order = JSON.parse(event.body || '{}');
@@ -116,10 +117,10 @@ export const notifyHandler = async (event, store) => {
     order.orderSummary = value.itemsSummary;
     order.totalSum = value.totalAmount;
     order.paymentMethod = 'Оплату ще не підтверджено';
-    if (!botToken || !chatIds.length) return response(event, 500, { error: 'Telegram unavailable' });
+    if (!botToken || !chatIds.length) return response(event, 500, { registered: true, error: 'Telegram unavailable' });
     const message = buildMessage(order);
 
-    const results = await Promise.allSettled([...new Set(chatIds)].map(async (chatId) => {
+    const results = await Promise.allSettled(chatIds.map(async (chatId) => {
       const telegramResponse = await fetch(
         `https://api.telegram.org/bot${botToken}/sendMessage`,
         {
@@ -134,14 +135,16 @@ export const notifyHandler = async (event, store) => {
       return telegramResponse.ok && (await telegramResponse.json()).ok === true;
     }));
 
-    const sent = results.filter(item => item.status === 'fulfilled' && item.value).length;
+    const delivered = chatIds.filter((_, i) => results[i].status === 'fulfilled' && results[i].value);
+    const sent = delivered.length;
     const failed = results.length - sent;
 
     if (sent === 0) {
       console.error('Telegram delivery failed for all configured chats');
-      return response(event, 502, { error: 'Telegram delivery failed', sent, failed });
+      return response(event, 502, { registered: true, error: 'Telegram delivery failed', sent, failed });
     }
 
+    await recordSiteDelivery(store, value.id, delivered).catch(() => console.error('site_delivery_unconfirmed'));
     if (failed) console.warn('Telegram delivery incomplete', { sent, failed });
     return response(event, 200, { success: true, sent, failed });
   } catch {

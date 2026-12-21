@@ -18,9 +18,12 @@ export async function submitOrder(fields: Record<string, string>, detailedSummar
       }),
       signal: AbortSignal.timeout(10000)
     });
-    const result = response.ok && await response.json();
-    return result?.success === true && result.sent > 0 && result.failed === 0;
+    const result = await response.json();
+    return {
+      registered: result?.registered === true || (response.ok && result?.success === true),
+      notified: response.ok && result?.success === true && result.sent > 0 && result.failed === 0
+    };
   } catch {
-    return false;
+    return { registered: false, notified: false };
   }
 }

@@ -5,6 +5,7 @@ import { change, read, db, dayBefore, indexOrder, operators, sendOnce, stateKey,
 import { readCarrier, readCheckbox, observation, issue } from '../lib/delivery-audit.js';
 import { reportRows } from '../lib/ops-dashboard.js';
 import { report } from '../lib/ops-report.js';
+import { checkSiteSubmissions } from '../lib/site-order-watch.js';
 
 // Import history into derived indexes only. Never replay a checkout, even
 // when an operator has corrected an order outside Telegram.
@@ -112,7 +113,11 @@ export const handler = async event => {
   if (process.env.CONTEXT && process.env.CONTEXT !== 'production') return { statusCode:204 };
   try {
     connectOrderStore(event);
-    const result = await audit({ store:db(event),bot:telegramClient(process.env.TELEGRAM_BOT_TOKEN),env:process.env });
+    const context = { store:db(event),bot:telegramClient(process.env.TELEGRAM_BOT_TOKEN),env:process.env };
+    const [main, forms] = await Promise.allSettled([audit(context), checkSiteSubmissions(context)]);
+    if (forms.status === 'rejected') console.error('site_form_check_incomplete');
+    if (main.status === 'rejected') throw main.reason;
+    const result = main.value;
     console.info('miva_audit',result);
     return { statusCode:200,body:JSON.stringify(result) };
   } catch {
