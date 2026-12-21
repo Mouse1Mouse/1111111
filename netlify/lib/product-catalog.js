@@ -88,10 +88,21 @@ export function quotedIndividualSet(summary, totalAmount) {
   // Only bedding components and sizes. Never treat a free-form extra,
   // another set, a separate price or a leftover balance as part of the set.
   const parts = body.slice(0, quote?.index ?? body.length).replace(/[ ,;.]+$/u, '');
-  const component = /^(?:підковдра|додаткова підковдра|простирадло(?: на (?:резинці|гумці))?|наволочки(?:\s*\(?2\s*шт\.?\)?)?)\s*[:,-]?\s*\d{2,3}\s*x\s*\d{2,3}(?:\s*x\s*\d{1,2})?(?:\s*см)?$/u;
-  const lines = parts ? parts.split(/\s*;\s*/u) : [];
-  if (lines.some(line => !component.test(line)) ||
-      new Set(lines.map(line => line.split(' ')[0])).size !== lines.length) return null;
+  const component = /^(підковдра|додаткова підковдра|простирадло(?: на (?:резинці|гумці))?|наволочки|додаткова наволочка|додаткові наволочки)\s*[:,–-]?\s*(.*)$/u;
+  const seen = new Set();
+  for (const line of parts ? parts.split(/\s*;\s*/u) : []) {
+    const match = line.match(component);
+    if (!match) return null;
+    const [, label, details] = match;
+    const key = label.replace(/^простирадло.*/u, 'простирадло').replace(/^додатков[аі] наволочк[аи]$/u, 'extra-pillow');
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const count = details.match(/^(?:\(([1-9])\s*шт\.?\)|([1-9])\s*шт\.?)[ ,]+|[ ,]+(?:\(([1-9])\s*шт\.?\)|([1-9])\s*шт\.?)$/u);
+    const quantity = count?.slice(1).find(Boolean);
+    if (quantity && quantity !== (label.endsWith('наволочки') ? '2' : '1')) return null;
+    const size = count ? details.replace(count[0], '') : details;
+    if (!/^\d{2,3}\s*x\s*\d{2,3}(?:\s*x\s*\d{1,2})?(?:\s*см)?$/u.test(size)) return null;
+  }
   return fiscalLine(INDIVIDUAL_SET, 1, total / 100);
 }
 const FITTED_TARIFFS = Object.freeze([250, 450].map(price =>

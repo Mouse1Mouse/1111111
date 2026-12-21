@@ -306,8 +306,21 @@ test('one individual set: explicitly attest the 2700 bundle once, link 1350 adva
   }
 }));
 
+test('individual bundle includes its extra duvet and pillowcases once at the stated total', () => {
+  for (const extra of ['додаткова наволочка, 50/70, 1 шт', 'додаткові наволочки (2 шт), 70×70',
+    'додаткові наволочки 50х70 (2 шт)', 'додаткова наволочка 50×70']) {
+    const text = customSummary.replace('. Загальна', '; ' + extra + '. Загальна').replace('2700', '3 050');
+    const line = quotedIndividualSet(text, 3050);
+    assert.deepEqual([line.sku, line.quantity, line.unitPrice], ['MIVA-BED-INDIVIDUAL', 1, 3050]);
+    assert.equal(quotedIndividualSet(text, 2700), null);
+    assert.equal(quotedIndividualSet(text.replace(extra, extra + ' за 350 грн'), 3050), null);
+    assert.equal(quotedIndividualSet(text.replace(extra, extra + '; ' + extra), 3050), null);
+  }
+});
+
 test('an individual set cannot absorb another product, quantity, conflicting price or placeholder', () => {
   for (const summary of [customSummary.replace('2700','2750'), customSummary.replace('155х210','155х210 за 900 грн'),
+    customSummary.replace('2 шт', '1 або 2 шт'), customSummary.replace('2 шт', '2 шт), 50/70; додаткова наволочка (2 шт'),
     '2 ' + customSummary, customSummary + '; рушники', 'Комплект двоспальний', 'Комплект індивідуальний розмір + плед']) {
     assert.equal(quotedIndividualSet(summary, 2700), null);
   }
