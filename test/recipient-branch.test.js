@@ -70,3 +70,36 @@ test('Одесса normalizes to Одеса, not Нова Одеса', async t =
     { ...village, MainDescription: 'Нова Одеса', Present: 'м. Нова Одеса' }], () => [branch]);
   assert.deepEqual(await resolveNovaPoshtaWarehouse('Одесса', '320', options), branch);
 });
+
+test('Кам’янське: normalize apostrophes in both the directory request and exact match', async t => {
+  const place = { ...city, MainDescription: 'Камʼянське', Present: "м. Кам'янське, Дніпропетровська обл." };
+  const office = { ...branch, Number: '5' };
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    const { calledMethod, methodProperties: props } = JSON.parse(init.body);
+    if (calledMethod === 'searchSettlements') {
+      assert.equal(props.CityName, "Кам'янське");
+      return Response.json({ success: true, data: [{ Addresses: [place] }] });
+    }
+    assert.equal(calledMethod, 'getWarehouses');
+    assert.equal(props.SettlementRef, 'city');
+    assert.equal(props.WarehouseId, '5');
+    return Response.json({ success: true, data: [office] });
+  });
+  for (const mark of ["'", '’', '‘', 'ʼ', 'ʻ', '`', '´', '＇']) {
+    assert.deepEqual(await resolveNovaPoshtaWarehouse(
+      'м. Кам' + mark + 'янське, Дніпропетровська обл.', 'Відділення №5', options), office);
+  }
+});
+
+test('Кам’янське: same-name settlements still require a choice before using branch 5', async t => {
+  const places = [
+    { ...village, MainDescription: "Кам'янське", Present: "с. Кам'янське, Одеська обл." },
+    { ...city, MainDescription: 'Кам’янське', Present: "м. Кам'янське, Дніпропетровська обл." }
+  ];
+  setup(t, places, p => [{ ...branch, Number: '5', SettlementRef: p.SettlementRef }]);
+  await assert.rejects(resolveNovaPoshtaWarehouse('Кам’янське', '№5', options),
+    e => e.message === 'nova_poshta_city_ambiguous' && e.settlements.length === 2);
+  const selected = await resolveNovaPoshtaWarehouse('Кам’янське', '№5', { ...options, settlementRef: 'city' });
+  assert.equal(selected.SettlementRef, 'city');
+  assert.equal(selected.Number, '5');
+});

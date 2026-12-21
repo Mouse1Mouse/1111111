@@ -200,8 +200,18 @@ async function resolveSender(options = {}) {
   };
 }
 
+// Nova Poshta can return zero matches for a typographic apostrophe. Keep
+// the original order text and normalize only directory queries/comparisons.
+function directorySpelling(value) {
+  return value.replace(/[’‘ʼʻ`´＇]/gu, "'");
+}
+
+function settlementNameKey(value) {
+  return directorySpelling(cleanText(value, 120)).toLocaleLowerCase('uk-UA');
+}
+
 export function recipientCityName(value) {
-  return cleanText(value, 120)
+  return directorySpelling(cleanText(value, 120))
     .split(',')[0]
     .replace(/^(?:(?:місто|село|селище)\s+|смт(?:\.\s*|\s+)|[мс](?:\.\s*|\s+))/iu, '')
     .trim()
@@ -247,7 +257,7 @@ export async function searchNovaPoshtaSettlements(cityValue, options = {}) {
   }
   const exactName = city.toLocaleLowerCase('uk-UA');
   const hasExactName = (items) => items.some((item) =>
-    cleanText(item.MainDescription, 120).toLocaleLowerCase('uk-UA') === exactName
+    settlementNameKey(item.MainDescription) === exactName
   );
   if (hasExactName(authenticatedResults) || options.allowAnonymousDirectoryFallback === false) {
     return authenticatedResults;
@@ -330,9 +340,9 @@ function settlementTypePrefix(value) {
 }
 
 function normalizedSettlementText(value) {
-  return cleanText(value, 300)
+  return directorySpelling(cleanText(value, 300))
     .toLocaleLowerCase('uk-UA')
-    .replace(/[.’'`]/gu, '')
+    .replace(/[.']/gu, '')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
 }
@@ -428,7 +438,7 @@ async function resolveDestination(cityValue, options, recipientNumber) {
     throw new Error('nova_poshta_city_not_found');
   }
   const exact = settlements.filter(
-    (item) => cleanText(item.MainDescription, 120).toLocaleLowerCase('uk-UA') === city
+    (item) => settlementNameKey(item.MainDescription) === city
   );
   const candidates = exact.length ? exact : settlements;
   const requestedType = settlementTypePrefix(cityValue);
