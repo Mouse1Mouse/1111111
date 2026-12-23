@@ -309,6 +309,29 @@ test('matches a Telegram Euro card and a separately listed fitted sheet without 
   assert.equal(matchOrderSummaryToCatalog(summary.replace('165/200/25', '165/200/25, 2 шт'), 2700).status, 'matched');
 });
 
+test('copied set label survives a pillowcase-only extraction, never guessed by price', () => {
+  const raw = 'Ваше замовлення:\n«Бордо» однотон\nРозмір сімейний\nНаволочки (2 шт) - 70/70\nЗагальна Вартість - 1950 грн';
+  const result = {itemsSummary:'Наволочки (2 шт), розмір 70/70',totalAmount:1950};
+  const restored = applyOrderTextHints(result, raw);
+  assert.equal(matchOrderSummaryToCatalog(restored.itemsSummary,1950,{mode:'base_v1'}).items[0].sku,'MIVA-BED-FAMILY');
+  for (const text of [raw.replace('сімейний',''),raw+'\nРозмір Євро',raw+'\nДодаткова підковдра']) {
+    assert.equal(applyOrderTextHints(result,text).itemsSummary,result.itemsSummary);
+  }
+});
+
+test('linked checkout counts sets separately from included pillowcases and rejects conflicting summaries', () => {
+  const match = (text, total) => matchOrderSummaryToCatalog(text, total, { mode: 'base_v1' });
+  const euro = 'комплект постільної білизни, однотон, Євро — 1 шт.; наволочки (2 шт), 50/70 — кількість 1 комплект';
+  const pair = 'комплект постільної білизни, однотон, євро двоспальний, наволочки (2 шт) 70/70, кількість 2, загальна вартість 3700 грн';
+  assert.deepEqual(match(euro, 1800).items.map(x=>[x.sku,x.quantity]), [['MIVA-BED-EURO',1]]);
+  assert.deepEqual(match(pair, 3700).items.map(x=>[x.sku,x.quantity]), [['MIVA-BED-EURO-2',2]]);
+  assert.equal(match(pair + ' комплект постільної білизни, євро двоспальний, кількість 1', 3700).issue, 'quantity');
+  assert.equal(match('Наволочки (2 шт), розмір 70/70', 1950).status, 'needs_review');
+  assert.equal(match('Комплект сімейний; наволочки (2 шт), розмір 70/70', 1950).items[0].quantity, 1);
+  assert.equal(match('Комплект Євро, наволочки (2 шт), 70/70', 3600).status, 'needs_review');
+  for (const q of ['0','1 або 2','2,5','2-3','100']) assert.equal(match('Комплект Євро, кількість ' + q, 1800).issue, 'quantity');
+});
+
 test('fiscal base catalog resolves fitted tariffs without turning colors or dimensions into new products', () => {
   const options = { mode: 'base_v1' };
   const summary = 'комплект постільної білизни, Євро; наволочки (2 шт), 50/70; простирадло на резинці, 173/211/31';

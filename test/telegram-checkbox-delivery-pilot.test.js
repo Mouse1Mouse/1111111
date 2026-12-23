@@ -10,9 +10,9 @@ const customSummary = 'Комплект постільної білизни, і�
 
 async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongChain = false, callback,
   stale = false, mutateDuringCarrier = false, createdBeforeCutover = false, closedShift = false,
-  advancePaused = false, fittedEuro = false, sendEmail = false, bundle = false, draftTest = false, onExtract } = {}) {
+  advancePaused = false, fittedEuro = false, sendEmail = false, bundle = false, draftTest = false, onExtract, sample } = {}) {
   const mixed = mode === 'linked';
-  const total = bundle ? 2700 : fittedEuro ? 2250 : 1750;
+  const total = sample?.total ?? (bundle ? 2700 : fittedEuro ? 2250 : 1750);
   const advance = bundle ? 1350 : mixed ? 200 : 0;
   const cod = total - advance;
   const id = draftTest ? 'MIVA-IG-261221-00FADE' : mixed ? 'MIVA-SYNTHETIC-LINKED' : 'MIVA-SYNTHETIC-COD';
@@ -32,6 +32,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
       ? 'комплект постільної білизни, Євро; наволочки (2 шт), 50/70; простирадло на резинці, 165/200/25; 2250 грн'
       : 'Комплект постільної білизни двоспальний', totalAmount: total, prepaymentAmount: advance },
   createdBeforeCutover ? { now: new Date(Date.now() - 3_600_000).toISOString() } : {});
+  if (sample) order.itemsSummary = sample.text;
   if (draftTest) order.createdByChatId = '42';
   const settings = { TELEGRAM_WEBHOOK_SECRET: 'synthetic-secret', TELEGRAM_BOT_TOKEN: 'synthetic-bot',
     TELEGRAM_OPERATOR_CHAT_IDS: '42,99', MIVA_MONOBANK_OPERATOR_CHAT_IDS: '42,99',
@@ -130,7 +131,7 @@ async function checkoutFixture({ mode = 'plain', advanceStatus = 'done', wrongCh
         assert.equal(JSON.parse(data.get(attemptKey).text).state, 'advance_reserved');
         const payload = JSON.parse(options.body);
         assert.equal(payload.id, advanceId);
-        assert.deepEqual(payload.goods.map(({ good, quantity }) => [good.code, good.price, quantity]), bundle
+        assert.deepEqual(payload.goods.map(({ good, quantity }) => [good.code, good.price, quantity]), sample ? sample.goods : bundle
           ? [['MIVA-BED-INDIVIDUAL', 270000, 1000]] : fittedEuro
           ? [['MIVA-BED-EURO', 180000, 1000], ['MIVA-SHEET-FITTED-TIER-450', 45000, 1000]]
           : [['MIVA-BED-200', 175000, 1000]]);
@@ -382,6 +383,19 @@ test('an individual set cannot absorb another product, quantity, conflicting pri
   }
   assert.equal(quotedIndividualSet('Комплект індивідуальний розмір', 1), null);
 });
+
+for (const sample of [
+  {text:'комплект постільної білизни, однотон, Євро — 1 шт.; наволочки (2 шт), 50/70 — кількість 1 комплект',total:1800,goods:[['MIVA-BED-EURO',180000,1000]]},
+  {text:'Комплект постільної білизни, сімейний; Наволочки (2 шт), розмір 70/70',total:1950,goods:[['MIVA-BED-FAMILY',195000,1000]]},
+  {text:'Комплект постільної білизни, євро двоспальний, кількість 2; наволочки (2 шт) 70/70',total:3700,goods:[['MIVA-BED-EURO-2',185000,2000]]}
+]) test('linked Telegram checkout with 200 advance for ' + sample.total, () => checkoutFixture({
+  mode:'linked', sample, callback:async ({click, outbound, data, attemptKey})=>{
+    await click('np_create');
+    assert.equal(JSON.parse(data.get(attemptKey).text).state,'created');
+    assert.equal(outbound.filter(x=>x==='/api/v1/prepayment-receipts').length,1);
+    assert.equal(outbound.filter(x=>x==='/api/v1/ettn/prepayment').length,1);
+  }
+}));
 
 test('Telegram links a Euro set and a 165x200x25 fitted sheet with a 200 advance and 2050 due', () => checkoutFixture({
   mode: 'linked', fittedEuro: true, callback: async ({ click, messages, outbound, data, attemptKey }) => {

@@ -954,7 +954,7 @@ function shipmentPreviewHtml(shipment) {
         ? `🧵 Підтверджуєте 1 індивідуальний комплект за ${money(shipment.totalAmount)} з усіма складовими. Якщо щось продається окремо — виправте товари перед створенням ТТН.`
         : null,
       LINKED_ITEM_QUESTIONS[shipment.linkedCheckout.fiscalIssue]
-        ? `⚠️ ${LINKED_ITEM_QUESTIONS[shipment.linkedCheckout.fiscalIssue]} Можна створити лише ТТН; чек і проєкт створено не буде.`
+        ? `⚠️ <b>Без чека й проєкту.</b> ${LINKED_ITEM_QUESTIONS[shipment.linkedCheckout.fiscalIssue]} Натисніть «Уточнити товар» і вкажіть основний товар, розмір і кількість, а потім додаткові товари.`
         : linkedAdvancePaused()
         ? '«Створити ТТН» підтверджує, що аванс отримано. Автоматичний чек і проєкт на залишок вимкнені; їх потрібно опрацювати вручну.'
         : '«Створити ТТН» підтверджує, що аванс уже отримано й чек на нього ще не пробивали. Бот оформить чек і підготує проєкт на залишок.'
@@ -1013,9 +1013,9 @@ function shipmentPreviewKeyboard(shipment) {
     }
     const confirmation = shipment.linkedCheckout?.nonce ? `${shipment.linkedCheckout.nonce}:` : '';
     if (preview?.fiscalIssue || isIndividualSet(preview)) {
-      rows.push([{ text: '✏️ Уточнити товар у картці', callback_data: `order_edit:${shipment.orderId}` }]);
+      rows.push([{ text: '✏️ Уточнити товар', callback_data: `order_field:items:${shipment.orderId}` }]);
     }
-    rows.push([{ text: preview?.fiscalIssue ? '🚚 Створити лише ТТН'
+    rows.push([{ text: preview?.fiscalIssue ? '⚠️ Лише ТТН — без чека й проєкту'
       : isIndividualSet(preview) ? '✅ 1 комплект за ' + money(shipment.totalAmount) + ' — створити ТТН'
       : '✅ Підтвердити й створити ТТН',
       callback_data: `${isIndividualSet(preview) ? 'np_bundle' : 'np_create'}:${confirmation}${shipment.orderId}` }]);

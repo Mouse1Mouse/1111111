@@ -149,6 +149,21 @@ function explicitQuantity(text, nounPattern) {
   return Number.isInteger(quantity) && quantity > 0 && quantity <= 99 ? quantity : 1;
 }
 
+// Included pillowcases are not additional sets. Never infer the count from
+// the total, or pick one of two conflicting counts from screenshots.
+function bedSetQuantity(text) {
+  const counts = [];
+  const labels = /(?:^|[\s,;])кількість\s*[:=]?\s*([1-9]\d?)(?=\s|[,;.]|$)/gu;
+  for (const m of text.matchAll(labels)) counts.push(Number(m[1]));
+  if ((text.match(/кількість/gu) ?? []).length !== counts.length ||
+      /кількість\s*[:=]?\s*\d+\s*(?:або|[-/]|[.,]\d|x\s*\d)/u.test(text)) return null;
+  const head = text.split(/наволоч|простирад|підковдр/u, 1)[0];
+  for (const m of head.matchAll(ADD_ON_QUANTITY)) counts.push(Number(m[1]));
+  for (const m of text.matchAll(/(?:^|[\s,;])(\d+)\s*комплект(?:и|ів)?(?=[\s,;.]|$)/gu)) counts.push(Number(m[1]));
+  if (new Set(counts).size > 1 || counts.some(q => q < 1 || q > 99)) return null;
+  return counts[0] ?? 1;
+}
+
 function findBedSet(text, totalAmount, hasAdditionalItem) {
   const sets = SOTA_PRODUCT_CATALOG.filter((item) => item.kind === 'bed_set');
   const ordered = [
@@ -164,7 +179,7 @@ function findBedSet(text, totalAmount, hasAdditionalItem) {
     if (item.aliases.some((alias) => text.includes(normalize(alias)))) return item;
   }
   // Telegram may put the standard size in its own clause, before the included pillowcases.
-  if (/(?:^|[,;:\-])\s*(?:розмір\s*[:\-]?\s*)?(?:євро|евро)(?=\s*(?:[,;]|$))/u.test(text)) {
+  if (/(?:^|[,;:\-])\s*(?:розмір\s*[:\-]?\s*)?(?:євро|евро)(?=\s*(?:[,;]|-?\s*\d+\s*(?:шт|од)(?:[.;,\s]|$)|$))/u.test(text)) {
     return CATALOG_BY_SKU.get('MIVA-BED-EURO');
   }
 
@@ -322,7 +337,9 @@ export function matchOrderSummaryToCatalog(itemsSummary, totalAmount, { mode } =
 
   if (baseKinds.bedSet) {
     const bedSet = findBedSet(base, totalAmount, useBaseGoods || baseKinds.fittedSheet || extras.length > 0);
-    if (bedSet) matches.push(fiscalLine(bedSet, explicitQuantity(base, 'комплект')));
+    const quantity = useBaseGoods ? bedSetQuantity(base) : explicitQuantity(base, 'комплект');
+    if (quantity === null) tariffIssue ??= 'quantity';
+    else if (bedSet) matches.push(fiscalLine(bedSet, quantity));
   }
 
   if (fittedSheet) {

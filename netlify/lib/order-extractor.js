@@ -81,6 +81,8 @@ Keep an explicit shade or print code with the color, including leading zeroes, e
 For products, preserve one of these exact types when it is visible: комплект постільної білизни, підковдра, наволочки, простирадло, простирадло на резинці.
 Always preserve the exact size (for example 50×70, 145×220 or 160×200×30) because it is used to select the CheckBox catalog article.
 For bedding sets, preserve the exact set label when visible: півтораспальний, двоспальний, Євро, Євро двоспальний, сімейний or індивідуальний розмір.
+Keep the main set and its size even if the last line only specifies pillowcases. Do not replace a set with its components.
+Write the set count next to the set size, before included pillowcases. Do not duplicate the order summary as another product. Keep separately purchased extras marked as додаткова/додаткові.
 Recognize Ukrainian phone numbers written as +380XXXXXXXXX, 380XXXXXXXXX or 0XXXXXXXXX. Preserve every visible digit and never invent missing digits.
 Treat "наложка", "наложений платіж", "післяплата" and "NovaPay" as the COD balance.
 Treat "без передоплати" or "передоплати немає" as an explicit prepaymentAmount of 0.
@@ -196,6 +198,15 @@ export function applyPrepaymentChoice(draft, value) {
 export function applyOrderTextHints(result, sourceText) {
   const text = cleanOrderSourceText(sourceText);
   const hinted = { ...result };
+  // The copied MIVA template names the set on its own line. Sometimes only
+  // the next line (the two included pillowcases) survives extraction.
+  const setRows = [...text.matchAll(/^ *розмір *[:–—-]? *(сімейний|євро двоспальний|євро|двоспальний|півтораспальний) *$/gimu)];
+  if (setRows.length === 1 && /^ *ваше замовлення *:/imu.test(text) &&
+      /^ *наволочки *\(2 шт\.?\) *[-–—]? *(?:50|70)[/хx×]70 *$/imu.test(text) &&
+      !/додатков|окремо|підковдр|простирад|резинк|гумц|рушник|\+(?!380)|(?:^|\s)або\s|замість|кількість/iu.test(text) &&
+      /^наволочки\s*\(2 шт\.?\),?\s*(?:розмір\s*)?(?:50|70)[/хx×]70\.?$/iu.test(hinted.itemsSummary ?? '')) {
+    hinted.itemsSummary = 'Комплект постільної білизни, ' + setRows[0][1] + '; ' + hinted.itemsSummary;
+  }
   if (/(?:без\s+передоплат[и]|передоплат[аи]\s+(?:немає|відсутня)|без\s+авансу)/iu.test(text)) {
     hinted.prepaymentAmount = 0;
   }
